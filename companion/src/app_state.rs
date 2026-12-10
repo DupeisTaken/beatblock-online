@@ -219,6 +219,31 @@ fn localize_host_schedule(message: &mut Envelope, local_now_ms: u64) {
     }
 }
 
+fn is_terminal_disconnect_reason(reason: &str) -> bool {
+    let normalized = reason.to_ascii_lowercase();
+    normalized.contains("rejected")
+        || normalized.contains("removed from the room")
+        || normalized.contains("room closed")
+        || normalized.contains("room is closed")
+        || normalized.contains("runtime stopped")
+        || normalized == "username taken"
+        || normalized.contains("race is in progress")
+        || normalized.contains("player limit")
+        || normalized.contains("spectator limit")
+        || normalized.contains("grace period expired")
+        || normalized.contains("forbidden or oversized")
+        || normalized.contains("incompatible")
+        || normalized.contains("protocol")
+        || normalized.contains("display name must contain")
+        || normalized.contains("already connected")
+        || normalized.contains("participant left room")
+        || normalized.contains("session superseded")
+        || normalized.contains("incorrect room password")
+        || normalized.contains("build mismatch")
+        || normalized.contains("too many password attempts")
+        || normalized.contains("cannot enforce room modifiers")
+}
+
 #[derive(Clone)]
 struct ReconnectRequest {
     address: SocketAddr,
@@ -927,13 +952,13 @@ mod tests {
             .request_join("Duplicate", ParticipantRole::Player)
             .unwrap();
         *state.room.write().await = room;
-        *state.local_session_id.write().await = Some(local_session);
+        *state.local_session_id.write().await = Some(local_session.clone());
         *state.connection_status.write().await = "connected".into();
         let mut events = state.events.subscribe();
 
         state
             .handle_network_event(NetworkEvent::Disconnected {
-                session_id: "host-session".into(),
+                session_id: local_session,
                 reason: "username taken".into(),
             })
             .await
@@ -1674,6 +1699,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_disconnect_event_from_prior_session_is_ignored() {
+        let root = temporary("stale-disconnect");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        *state.local_session_id.write().await = Some("session-current".into());
+        *state.connection_status.write().await = "connected".into();
+
+        state
+            .handle_network_event(NetworkEvent::Disconnected {
+                session_id: "session-previous".into(),
+                reason: "QUIC connection closed".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.local_session_id.read().await.as_deref(),
+            Some("session-current")
+        );
+        assert_eq!(state.connection_status.read().await.as_str(), "connected");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn host_policy_capacity_and_grace_rejections_are_terminal_and_do_not_reconnect() {
+        for terminal in [
+            "a race is in progress; retry joining after results",
+            "room has reached its 16 player limit",
+            "room has reached its 32 spectator limit",
+            "Reconnect grace period expired",
+            "Peer sent a forbidden or oversized control message",
+            "This room uses Beatblock Online protocol v3; update every client",
+            "Join request rejected by host",
+            "username taken",
+            "Room closed by host",
+        ] {
+            assert!(
+                is_terminal_disconnect_reason(terminal),
+                "reason must be terminal: {terminal}"
+            );
+        }
+        for transient in [
+            "timed out",
+            "QUIC connection closed",
+            "Control stream closed",
+            "connection lost",
+        ] {
+            assert!(
+                !is_terminal_disconnect_reason(transient),
+                "transient reason must allow reconnect: {transient}"
+            );
+        }
+
+        let root = temporary("terminal-no-reconnect");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        *state.local_session_id.write().await = Some("session-1".into());
+        *state.connection_status.write().await = "connected".into();
+        *state.reconnect_request.write().await = Some(ReconnectRequest {
+            address: "127.0.0.1:32145".parse().unwrap(),
+            password: "correct horse".into(),
+            display_name: "Player".into(),
+            role: ParticipantRole::Player,
+            game_build: None,
+        });
+
+        state
+            .handle_network_event(NetworkEvent::Disconnected {
+                session_id: "session-1".into(),
+                reason: "room has reached its 16 player limit".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(state.connection_status.read().await.as_str(), "offline");
+        assert!(state.reconnect_request.read().await.is_none());
+        assert!(state.reconnect_task.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn reconnect_deadline_is_not_reset_until_room_snapshot_admits_local_session() {
+        let root = temporary("reconnect-deadline");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room = RoomEngine::host("Grace".into(), "Host".into(), AdmissionMode::PasswordOnly);
+        let player = room
+            .request_join("Player", ParticipantRole::Player)
+            .unwrap();
+        *state.local_session_id.write().await = Some(player.clone());
+
+        let original_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+        *state.reconnect_deadline.lock().unwrap() = Some(original_deadline);
+
+        // A snapshot without our session does not clear the deadline.
+        let other_room =
+            RoomEngine::host("Other".into(), "Host".into(), AdmissionMode::PasswordOnly);
+        state
+            .apply_host_message(
+                &player,
+                Envelope::new(
+                    "room.snapshot",
+                    1,
+                    serde_json::to_value(&other_room.snapshot).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *state.reconnect_deadline.lock().unwrap(),
+            Some(original_deadline)
+        );
+
+        // A snapshot that includes our session clears the deadline.
+        state
+            .apply_host_message(
+                &player,
+                Envelope::new(
+                    "room.snapshot",
+                    2,
+                    serde_json::to_value(&room.snapshot).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(state.reconnect_deadline.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn leave_room_clears_dirty_flag_and_never_persists_offline_room_to_history() {
+        let root = temporary("offline-history");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        state.mark_room_dirty();
+        state.leave_room().await.unwrap();
+        assert!(!state.room_dirty.load(Ordering::Acquire));
+        assert!(state.storage.history().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn non_host_persists_results_and_set_complete_snapshots_to_match_history() {
+        let root = temporary("non-host-history");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room =
+            RoomEngine::host("Finals".into(), "Host".into(), AdmissionMode::PasswordOnly);
+        let player = room.request_join("Guest", ParticipantRole::Player).unwrap();
+        *state.local_session_id.write().await = Some(player.clone());
+        state.is_host.store(false, Ordering::Release);
+
+        // Forming snapshot should not be written to match_history by a guest.
+        state
+            .apply_host_message(
+                &player,
+                Envelope::new(
+                    "room.snapshot",
+                    1,
+                    serde_json::to_value(&room.snapshot).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(state.storage.history().unwrap().is_empty());
+
+        // Results snapshot IS persisted to match_history.
+        room.snapshot.lifecycle = crate::model::RoomLifecycle::Results;
+        room.snapshot.updated_at_ms += 100;
+        state
+            .apply_host_message(
+                &player,
+                Envelope::new(
+                    "room.snapshot",
+                    2,
+                    serde_json::to_value(&room.snapshot).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let history = state.storage.history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, room.snapshot.id);
+        assert_eq!(history[0].lifecycle, crate::model::RoomLifecycle::Results);
+
+        // SetComplete updates the persisted history entry.
+        room.snapshot.lifecycle = crate::model::RoomLifecycle::SetComplete;
+        room.snapshot.updated_at_ms += 100;
+        state
+            .apply_host_message(
+                &player,
+                Envelope::new(
+                    "room.snapshot",
+                    3,
+                    serde_json::to_value(&room.snapshot).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let history = state.storage.history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].lifecycle,
+            crate::model::RoomLifecycle::SetComplete
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn changing_or_closing_active_chart_clears_pending_transfer_offers_and_temp_files() {
         let root = temporary("stale-offers");
         let (state, _) =
@@ -1817,6 +2051,29 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn early_host_room_validation_failure_does_not_strand_connection_status_in_starting() {
+        let root = temporary("host-early-fail");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        // require_same_game_build = true without a client.hello build identity fails early.
+        let result = state
+            .host_room(HostRoomOptions {
+                room_name: "Strict Room".into(),
+                password: "correct horse".into(),
+                port: 0,
+                admission_mode: AdmissionMode::PasswordOnly,
+                host_participating: true,
+                validity_checks_enabled: true,
+                require_same_game_build: true,
+                modifiers: crate::model::RoomModifiers::default(),
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(state.connection_status.read().await.as_str(), "offline");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[derive(Clone)]
@@ -1839,7 +2096,7 @@ pub struct AppState {
     pub connection_status: Arc<RwLock<String>>,
     pub host_join_address: Arc<RwLock<Option<SocketAddr>>>,
     pub nat_method: Arc<RwLock<Option<String>>>,
-    mapped_host_port: Arc<RwLock<Option<u16>>>,
+    mapped_host_port: Arc<RwLock<Option<crate::nat::ActivePortMapping>>>,
     pub shutdown_requested: Arc<AtomicBool>,
     room_dirty: Arc<AtomicBool>,
     pub selected_chart_path: Arc<RwLock<Option<String>>>,
@@ -1862,6 +2119,7 @@ pub struct AppState {
     ipc_client_id: Arc<RwLock<Option<String>>>,
     control_in_flight: Arc<AtomicBool>,
     reconnect_request: Arc<RwLock<Option<ReconnectRequest>>>,
+    reconnect_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
     nat_renewal_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     reconnect_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -1946,6 +2204,7 @@ impl AppState {
                 ipc_client_id: Arc::new(RwLock::new(None)),
                 control_in_flight: Arc::new(AtomicBool::new(false)),
                 reconnect_request: Arc::new(RwLock::new(None)),
+                reconnect_deadline: Arc::new(Mutex::new(None)),
                 nat_renewal_task: Arc::new(Mutex::new(None)),
                 reconnect_task: Arc::new(Mutex::new(None)),
             },
@@ -2363,14 +2622,58 @@ impl AppState {
         if message.kind == "room.snapshot" || message.kind == "lobby.snapshot" {
             let snapshot: RoomSnapshot = serde_json::from_value(message.payload.clone())?;
             snapshot.modifiers.validate()?;
+            let previous_history_key = {
+                let room = self.room.read().await;
+                (
+                    room.snapshot.id.clone(),
+                    room.snapshot.lifecycle,
+                    room.snapshot.updated_at_ms,
+                )
+            };
             *self.lobby.write().await = serde_json::to_value(&snapshot)?;
             self.room.write().await.snapshot = snapshot.clone();
+            let local = self.local_session_id.read().await.clone();
+            if let Some(local_id) = local.as_deref() {
+                if snapshot
+                    .participants
+                    .iter()
+                    .any(|participant| participant.session_id == local_id)
+                {
+                    *self
+                        .reconnect_deadline
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                }
+            }
+            if !self.is_host.load(Ordering::Relaxed)
+                && snapshot.id != "offline"
+                && matches!(
+                    snapshot.lifecycle,
+                    crate::model::RoomLifecycle::Results | crate::model::RoomLifecycle::SetComplete
+                )
+                && previous_history_key
+                    != (
+                        snapshot.id.clone(),
+                        snapshot.lifecycle,
+                        snapshot.updated_at_ms,
+                    )
+            {
+                let storage = self.storage.clone();
+                let stored = snapshot.clone();
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || storage.save_match_history(&stored))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result)
+                {
+                    tracing::warn!(%error, "failed to persist non-host match history");
+                }
+            }
             self.exports.publish_room(
                 self.room.read().await.snapshot.clone(),
                 self.renderer.slots(),
             );
             if self.local_mirror_enabled.load(Ordering::Acquire) {
-                let local = self.local_session_id.read().await.clone();
                 let still_allowed = local.is_some_and(|session_id| {
                     snapshot.participants.iter().any(|participant| {
                         participant.session_id == session_id
@@ -2475,7 +2778,8 @@ impl AppState {
                     }
                     if class == PeerMessageClass::Run {
                         let room_id = self.room.read().await.snapshot.id.clone();
-                        self.storage.queue_event(&room_id, &envelope)?;
+                        self.storage
+                            .queue_event_for_session(&room_id, &session_id, &envelope)?;
                         self.apply_run_to_room(&session_id, &envelope).await?;
                         self.sync_renderer_player(&session_id).await;
                         let _ = self.events.send(envelope);
@@ -2863,24 +3167,23 @@ impl AppState {
                     self.commentator_statuses.write().await.remove(&session_id);
                     self.broadcast_room().await?;
                 } else {
-                    let normalized_reason = reason.to_ascii_lowercase();
-                    let terminal_disconnect = normalized_reason.contains("rejected")
-                        || normalized_reason.contains("removed from the room")
-                        || normalized_reason.contains("room closed")
-                        || normalized_reason.contains("runtime stopped")
-                        || normalized_reason == "username taken";
-                    if terminal_disconnect {
+                    let connected_session = self.local_session_id.read().await.clone();
+                    if connected_session.as_deref() != Some(session_id.as_str()) {
+                        tracing::debug!(
+                            stale_session = %session_id,
+                            active_session = ?connected_session,
+                            "ignoring stale disconnect event from a previous room session"
+                        );
+                        return Ok(());
+                    }
+                    if is_terminal_disconnect_reason(&reason) {
                         self.leave_room().await?;
                         self.emit_error(reason);
                         return Ok(());
                     }
-                    let connected_session = self.local_session_id.read().await.clone();
                     let room_closed = self.room.read().await.snapshot.lifecycle
                         == crate::model::RoomLifecycle::Closed;
-                    if connected_session.is_some()
-                        && !room_closed
-                        && self.reconnect_request.read().await.is_some()
-                    {
+                    if !room_closed && self.reconnect_request.read().await.is_some() {
                         *self.connection_status.write().await = "reconnecting".into();
                         self.spawn_reconnect();
                     } else {
@@ -3139,11 +3442,6 @@ impl AppState {
             modifiers,
         } = options;
         let room_name = validated_room_name(&room_name)?;
-        self.cancel_reconnect();
-        self.cancel_nat_renewal();
-        self.release_nat_mapping().await;
-        *self.reconnect_request.write().await = None;
-        *self.connection_status.write().await = "starting".into();
         let host_name = self.config.read().await.display_name.clone();
         let room = initial_host_room(
             room_name,
@@ -3160,6 +3458,15 @@ impl AppState {
         } else {
             self.local_game_build_identity().await.ok()
         };
+        self.cancel_reconnect();
+        self.cancel_nat_renewal();
+        self.release_nat_mapping().await;
+        *self.reconnect_request.write().await = None;
+        *self
+            .reconnect_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self.connection_status.write().await = "starting".into();
         let local_address = match self
             .network
             .start_host_with_game_build(port, password, game_build, require_same_game_build)
@@ -3173,15 +3480,14 @@ impl AppState {
         };
         let mapping = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            crate::nat::map_host_port(local_address.port()),
+            crate::nat::map_host_port_tracked(local_address.port(), &self.mapped_host_port),
         )
         .await
         .ok()
         .and_then(Result::ok);
-        *self.mapped_host_port.write().await = mapping.as_ref().map(|_| local_address.port());
         let address = mapping
             .as_ref()
-            .map(|mapping| mapping.external_address)
+            .and_then(|mapping| mapping.external_address)
             .unwrap_or(local_address);
         *self.host_join_address.write().await = Some(address);
         *self.nat_method.write().await = mapping
@@ -3261,6 +3567,10 @@ impl AppState {
         self.cancel_reconnect();
         self.cancel_nat_renewal();
         self.release_nat_mapping().await;
+        *self
+            .reconnect_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.is_host.store(false, Ordering::Relaxed);
         *self.connection_status.write().await = "connecting".into();
         let game_build = self.local_game_build_identity().await.ok();
@@ -3508,6 +3818,11 @@ impl AppState {
                 .await;
         }
         *self.reconnect_request.write().await = None;
+        *self
+            .reconnect_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.room_dirty.store(false, Ordering::Release);
         self.network.clear_client_resume().await;
         self.renderer.stop_all();
         self.local_mirror_enabled.store(false, Ordering::Release);
@@ -3959,6 +4274,7 @@ impl AppState {
         self.cancel_nat_renewal();
         self.release_nat_mapping().await;
         self.room.write().await.close();
+        self.room_dirty.store(false, Ordering::Release);
         let room_publication = self.broadcast_room().await;
         self.renderer.stop_all();
         self.local_mirror_enabled.store(false, Ordering::Release);
@@ -3976,6 +4292,11 @@ impl AppState {
             .shutdown_with_reason("Room closed by host")
             .await;
         *self.reconnect_request.write().await = None;
+        *self
+            .reconnect_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.room_dirty.store(false, Ordering::Release);
         self.is_host.store(false, Ordering::Relaxed);
         *self.local_session_id.write().await = None;
         *self.connection_status.write().await = "offline".into();
@@ -4473,9 +4794,14 @@ impl AppState {
                 {
                     break;
                 }
-                if let Ok(mapping) = crate::nat::map_host_port(port).await {
-                    *state.mapped_host_port.write().await = Some(port);
-                    *state.host_join_address.write().await = Some(mapping.external_address);
+                let existing = state.mapped_host_port.read().await.clone();
+                if let Ok(mapping) =
+                    crate::nat::renew_host_port_tracked(existing, port, &state.mapped_host_port)
+                        .await
+                {
+                    if let Some(external_address) = mapping.external_address {
+                        *state.host_join_address.write().await = Some(external_address);
+                    }
                     *state.nat_method.write().await = Some(mapping.method.to_owned());
                     let _ = state.publish_runtime_snapshot().await;
                 }
@@ -4498,9 +4824,20 @@ impl AppState {
         {
             return;
         }
+        // Preserve the original 30-second reconnect deadline until the room
+        // actually admits/delivers a room.snapshot for this session.
+        let deadline = {
+            let mut guard = self
+                .reconnect_deadline
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard.get_or_insert_with(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30)
+            })
+        };
         let state = self.clone();
         *reconnect_task = Some(tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut terminal_error: Option<String> = None;
             for delay in [1_u64, 2, 4, 7, 7, 7] {
                 let delay = std::time::Duration::from_secs(delay);
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4530,11 +4867,20 @@ impl AppState {
                         let _ = state.publish_runtime_snapshot().await;
                         return;
                     }
-                    Ok(Err(error)) => tracing::warn!(%error, "room reconnect attempt failed"),
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        tracing::warn!(%error, "room reconnect attempt failed");
+                        if is_terminal_disconnect_reason(&message) {
+                            terminal_error = Some(message);
+                            break;
+                        }
+                    }
                     Err(_) => tracing::warn!("room reconnect attempt timed out"),
                 }
             }
-            state.emit_error("Could not reconnect within the 30-second room grace period".into());
+            state.emit_error(terminal_error.unwrap_or_else(|| {
+                "Could not reconnect within the 30-second room grace period".into()
+            }));
             // Detach our own completed handle before leave_room cancels any
             // externally running reconnect task.
             state
@@ -4574,25 +4920,36 @@ impl AppState {
     }
 
     pub async fn release_nat_mapping(&self) {
-        let Some(port) = self.mapped_host_port.write().await.take() else {
+        let Some(mapping) = self.mapped_host_port.write().await.take() else {
             return;
         };
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            crate::nat::unmap_host_port(port),
-        )
-        .await
-        {
+        let port = mapping.port();
+        match tokio::time::timeout(std::time::Duration::from_secs(2), mapping.unmap()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, port, "UPnP mapping cleanup failed"),
             Err(_) => tracing::warn!(port, "UPnP mapping cleanup timed out"),
         }
     }
 
+    /// Cleans up partial host/join state when an outer timeout or early setup
+    /// error interrupts room creation or connection.
+    pub async fn cleanup_failed_connection(&self, reason: &str) {
+        self.cancel_background_tasks();
+        self.release_nat_mapping().await;
+        self.network.shutdown_with_reason(reason).await;
+        self.network.clear_client_resume().await;
+        self.reset_offline_state().await;
+    }
+
     /// Clears local ownership after a failed host/join transaction without
     /// attempting another database write that could mask the original error.
     async fn reset_offline_state(&self) {
         self.cancel_background_tasks();
+        self.room_dirty.store(false, Ordering::Release);
+        *self
+            .reconnect_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.renderer.stop_all();
         self.local_mirror_enabled.store(false, Ordering::Release);
         self.commentator_subscribers.write().await.clear();
@@ -4690,15 +5047,17 @@ impl AppState {
     async fn sync_room_state(&self) -> Result<()> {
         let snapshot = self.room.read().await.snapshot.clone();
         *self.lobby.write().await = serde_json::to_value(&snapshot)?;
-        let storage = self.storage.clone();
-        let stored_snapshot = snapshot.clone();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || storage.save_room(&stored_snapshot, 120_000)),
-        )
-        .await
-        .context("room storage update timed out")?
-        .context("room storage worker stopped")??;
+        if snapshot.id != "offline" {
+            let storage = self.storage.clone();
+            let stored_snapshot = snapshot.clone();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || storage.save_room(&stored_snapshot, 120_000)),
+            )
+            .await
+            .context("room storage update timed out")?
+            .context("room storage worker stopped")??;
+        }
         self.exports
             .publish_room(snapshot.clone(), self.renderer.slots());
         let _ = self.events.send(Envelope::new(
@@ -4739,7 +5098,15 @@ impl AppState {
     }
 
     pub async fn publish_runtime_snapshot(&self) -> Result<()> {
-        let chart_cache_bytes = crate::transfer::cache_size(&self.data_dir.join("chart-cache"));
+        let cache_dir = self.data_dir.join("chart-cache");
+        let storage = self.storage.clone();
+        let (chart_cache_bytes, history) = tokio::task::spawn_blocking(move || {
+            let bytes = crate::transfer::cache_size(&cache_dir);
+            let history = storage.history()?;
+            Ok::<_, anyhow::Error>((bytes, history))
+        })
+        .await
+        .context("runtime snapshot storage worker stopped")??;
         let client = self.client.read().await.clone();
         let _ = self.events.send(Envelope::new(
             "runtime.snapshot",
@@ -4763,7 +5130,7 @@ impl AppState {
                 },
                 "chartCacheBytes":chart_cache_bytes,
                 "chartCacheSizeLabel":format!("{:.1} MB / 2 GB", chart_cache_bytes as f64 / 1_048_576.0),
-                "history":self.storage.history()?,
+                "history":history,
                 "settings":self.config.read().await.clone(),
                 "diagnostics":{
                     "protocolVersion":crate::model::PROTOCOL_VERSION,

@@ -62,12 +62,121 @@ impl RateLimitBucket {
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_REJECTION_FLUSH_DELAY: Duration = Duration::from_millis(250);
 const MAX_PENDING_AUTHENTICATIONS: usize = 64;
 const OUTGOING_QUEUE_CAPACITY: usize = 512;
 const TARGETED_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 const TRANSFER_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSFER_REQUEST_ID_CHARS: usize = 80;
 const MAX_TRANSFER_NAME_CHARS: usize = 256;
+
+/// Resolves a host address or `bbt://` join URI to an IPv4 socket address for
+/// the IPv4-only QUIC transport, preferring IPv4 even on dual-stack hosts where
+/// `localhost` or DNS returns IPv6 (`[::1]` / `AAAA`) records first.
+pub(crate) async fn resolve_ipv4_address(value: &str) -> Result<SocketAddr> {
+    let trimmed = value.trim();
+    let stripped = trimmed
+        .strip_prefix("bbt://")
+        .unwrap_or(trimmed)
+        .split('?')
+        .next()
+        .unwrap_or(trimmed);
+    let with_port = if stripped.starts_with('[') {
+        if stripped.contains("]:") {
+            stripped.to_owned()
+        } else {
+            format!("{stripped}:{}", crate::model::DEFAULT_HOST_PORT)
+        }
+    } else if stripped.matches(':').count() == 1 {
+        stripped.to_owned()
+    } else if stripped.contains(':') {
+        format!("[{stripped}]:{}", crate::model::DEFAULT_HOST_PORT)
+    } else {
+        format!("{stripped}:{}", crate::model::DEFAULT_HOST_PORT)
+    };
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(&with_port).await?.collect();
+    if resolved.is_empty() {
+        bail!("host address did not resolve");
+    }
+    resolved
+        .into_iter()
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "host address resolved only to IPv6, which is not supported by the IPv4-only direct QUIC transport"
+            )
+        })
+}
+
+#[derive(Default)]
+struct PasswordRateLimiter {
+    failures: HashMap<RateLimitBucket, VecDeque<Instant>>,
+    in_flight: HashMap<RateLimitBucket, usize>,
+}
+
+impl PasswordRateLimiter {
+    fn try_reserve(&mut self, bucket: RateLimitBucket, now: Instant) -> bool {
+        prune_password_failures(&mut self.failures, now);
+        let recorded = self.failures.get(&bucket).map_or(0, VecDeque::len);
+        let pending = self.in_flight.get(&bucket).copied().unwrap_or(0);
+        if recorded.saturating_add(pending) >= MAX_PASSWORD_FAILURES_PER_IP {
+            return false;
+        }
+        *self.in_flight.entry(bucket).or_insert(0) += 1;
+        true
+    }
+
+    fn release_in_flight(&mut self, bucket: RateLimitBucket) {
+        if let Some(count) = self.in_flight.get_mut(&bucket) {
+            if *count <= 1 {
+                self.in_flight.remove(&bucket);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+struct PasswordAttemptReservation {
+    limiter: Arc<Mutex<PasswordRateLimiter>>,
+    bucket: RateLimitBucket,
+    armed: bool,
+}
+
+impl PasswordAttemptReservation {
+    fn finish_password_failure(mut self, now: Instant) {
+        self.armed = false;
+        let mut limiter = self
+            .limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limiter.release_in_flight(self.bucket);
+        record_password_failure(&mut limiter.failures, self.bucket, now);
+    }
+
+    fn finish_password_success(mut self) {
+        self.armed = false;
+        let mut limiter = self
+            .limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limiter.release_in_flight(self.bucket);
+    }
+}
+
+impl Drop for PasswordAttemptReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut limiter = self
+                .limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            limiter.release_in_flight(self.bucket);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct HostGameBuildPolicy {
@@ -170,9 +279,14 @@ struct AuthChallenge {
     version: u8,
     #[serde(default)]
     room_modifiers_supported: bool,
+    #[serde(default)]
     spake_message: String,
+    #[serde(default)]
     nonce: String,
+    #[serde(default)]
     certificate_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +337,7 @@ pub struct NetworkHub {
     server_writer: Arc<RwLock<Option<mpsc::Sender<Envelope>>>>,
     server_connection: Arc<RwLock<Option<Connection>>>,
     endpoint: Arc<Mutex<Option<Endpoint>>>,
-    password_failures: Arc<RwLock<HashMap<RateLimitBucket, VecDeque<Instant>>>>,
+    password_rate_limiter: Arc<Mutex<PasswordRateLimiter>>,
     resume_sessions: Arc<RwLock<HashMap<String, String>>>,
     client_resume_token: Arc<RwLock<Option<String>>>,
     incoming_transfer_authorizations:
@@ -240,7 +354,7 @@ impl NetworkHub {
             server_writer: Arc::new(RwLock::new(None)),
             server_connection: Arc::new(RwLock::new(None)),
             endpoint: Arc::new(Mutex::new(None)),
-            password_failures: Arc::new(RwLock::new(HashMap::new())),
+            password_rate_limiter: Arc::new(Mutex::new(PasswordRateLimiter::default())),
             resume_sessions: Arc::new(RwLock::new(HashMap::new())),
             client_resume_token: Arc::new(RwLock::new(None)),
             incoming_transfer_authorizations: Arc::new(RwLock::new(HashMap::new())),
@@ -285,9 +399,7 @@ impl NetworkHub {
         let mut server_config = quinn::ServerConfig::with_single_cert(vec![cert_der], key.into())?;
         let transport = Arc::get_mut(&mut server_config.transport)
             .context("QUIC server transport configuration was unexpectedly shared")?;
-        transport.max_concurrent_bidi_streams(64u32.into());
-        transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-        transport.datagram_send_buffer_size(4 * 1024 * 1024);
+        configure_transport(transport)?;
         let endpoint = Endpoint::server(
             server_config,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
@@ -415,6 +527,9 @@ impl NetworkHub {
         )
         .await?;
         let challenge: AuthChallenge = read_frame(&mut recv).await?;
+        if let Some(error) = challenge.error {
+            bail!(error);
+        }
         if challenge.version != PROTOCOL_VERSION {
             bail!("host uses incompatible protocol version");
         }
@@ -461,11 +576,15 @@ impl NetworkHub {
         }
         *self.client_resume_token.write().await = welcome.resume_token.clone();
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTGOING_QUEUE_CAPACITY);
-        *self.server_writer.write().await = Some(outgoing_tx);
-        *self.server_connection.write().await = Some(connection.clone());
+        {
+            let mut server_conn = self.server_connection.write().await;
+            let mut server_writer = self.server_writer.write().await;
+            *server_writer = Some(outgoing_tx);
+            *server_conn = Some(connection.clone());
+        }
         *self.endpoint.lock().expect("endpoint mutex poisoned") = Some(endpoint);
-        self.spawn_writer(send, outgoing_rx);
-        self.spawn_reader(welcome.session_id.clone(), recv, connection.clone());
+        self.spawn_writer(send, outgoing_rx, connection.clone());
+        self.spawn_reader(welcome.session_id.clone(), recv, connection.clone(), false);
         let _ = self.events.try_send(NetworkEvent::Authenticated {
             session_id: welcome.session_id.clone(),
             display_name: display_name.trim().into(),
@@ -501,11 +620,10 @@ impl NetworkHub {
         let server_writer = self.server_writer.read().await.clone();
         if let Some(writer) = server_writer {
             if writer.try_send(envelope).is_err() {
+                *self.server_writer.write().await = None;
                 if let Some(connection) = self.server_connection.read().await.clone() {
                     connection.close(1u32.into(), b"control-message queue was full");
                 }
-                *self.server_writer.write().await = None;
-                *self.server_connection.write().await = None;
             }
         }
     }
@@ -534,19 +652,17 @@ impl NetworkHub {
             match tokio::time::timeout(TARGETED_SEND_TIMEOUT, writer.send(envelope)).await {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(error)) => {
+                    *self.server_writer.write().await = None;
                     if let Some(connection) = self.server_connection.read().await.clone() {
                         connection.close(1u32.into(), b"control stream closed");
                     }
-                    *self.server_writer.write().await = None;
-                    *self.server_connection.write().await = None;
                     return Err(error.into());
                 }
                 Err(_) => {
+                    *self.server_writer.write().await = None;
                     if let Some(connection) = self.server_connection.read().await.clone() {
                         connection.close(1u32.into(), b"control-message queue was full");
                     }
-                    *self.server_writer.write().await = None;
-                    *self.server_connection.write().await = None;
                     bail!("timed out enqueueing a control message for the room host");
                 }
             }
@@ -608,7 +724,13 @@ impl NetworkHub {
         let connections = self.peer_connections.read().await;
         for session_id in session_ids {
             if let Some(connection) = connections.get(session_id) {
-                connection.send_datagram(bytes.clone().into())?;
+                if let Err(error) = connection.send_datagram(bytes.clone().into()) {
+                    tracing::debug!(
+                        %session_id,
+                        %error,
+                        "failed to relay render sample datagram to commentator"
+                    );
+                }
             }
         }
         Ok(())
@@ -700,6 +822,12 @@ impl NetworkHub {
             .retain(|(authorized_session, _), _| authorized_session != session_id);
         if let Some(connection) = self.peer_connections.write().await.remove(session_id) {
             connection.close(1u32.into(), reason.as_bytes());
+            if allow_resume {
+                let _ = self.events.try_send(NetworkEvent::Disconnected {
+                    session_id: session_id.to_owned(),
+                    reason: reason.to_owned(),
+                });
+            }
         }
     }
 
@@ -721,37 +849,45 @@ impl NetworkHub {
         certificate_sha256: &[u8; 32],
     ) -> Result<()> {
         let remote_address = connection.remote_address();
-        {
-            let mut failures = self.password_failures.write().await;
-            if !password_attempt_allowed(
-                &mut failures,
-                RateLimitBucket::from_addr(remote_address.ip()),
-                Instant::now(),
-            ) {
-                bail!("too many password attempts from {remote_address}; retry later");
+        let bucket = RateLimitBucket::from_addr(remote_address.ip());
+        let reservation = {
+            let mut limiter = self
+                .password_rate_limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !limiter.try_reserve(bucket, Instant::now()) {
+                None
+            } else {
+                Some(PasswordAttemptReservation {
+                    limiter: self.password_rate_limiter.clone(),
+                    bucket,
+                    armed: true,
+                })
             }
-        }
+        };
+        let Some(reservation) = reservation else {
+            let message = "Too many password attempts; retry later";
+            if let Ok(Ok((mut send, _recv))) =
+                tokio::time::timeout(Duration::from_secs(1), connection.accept_bi()).await
+            {
+                reject_before_challenge(&connection, &mut send, message).await;
+            } else {
+                connection.close(1u32.into(), message.as_bytes());
+            }
+            bail!("too many password attempts from {remote_address}; retry later");
+        };
         let (mut send, mut recv) = connection.accept_bi().await?;
         let hello: AuthHello = read_frame(&mut recv).await?;
         if hello.version != PROTOCOL_VERSION {
-            write_frame(
-                &mut send,
-                &AuthWelcome {
-                    accepted: false,
-                    session_id: String::new(),
-                    message: "This room uses Beatblock Online protocol v3; update every client"
-                        .into(),
-                    resume_token: None,
-                    server_proof: None,
-                },
-            )
-            .await?;
+            let reason = "This room uses Beatblock Online protocol v3; update every client";
+            reject_before_challenge(&connection, &mut send, reason).await;
             bail!("incompatible participant protocol");
         }
         if !hello.room_modifiers_supported {
-            bail!(
-                "participant cannot enforce room modifiers; update every Beatblock Online client"
-            );
+            let reason =
+                "participant cannot enforce room modifiers; update every Beatblock Online client";
+            reject_before_challenge(&connection, &mut send, reason).await;
+            bail!("{reason}");
         }
         let client_message = BASE64.decode(hello.spake_message)?;
         let (spake, server_message) = Spake2::<Ed25519Group>::start_symmetric(
@@ -770,6 +906,7 @@ impl NetworkHub {
                 spake_message: BASE64.encode(&server_message),
                 nonce: BASE64.encode(nonce_bytes),
                 certificate_sha256: hex::encode(certificate_sha256),
+                error: None,
             },
         )
         .await?;
@@ -783,77 +920,31 @@ impl NetworkHub {
             b"client",
         )?;
         if !constant_time_eq(proof.proof.as_bytes(), expected.as_bytes()) {
-            // Hold the write guard in a named binding so deref coercion reaches
-            // the underlying map instead of passing the guard wrapper itself.
-            let mut failures = self.password_failures.write().await;
-            record_password_failure(
-                &mut failures,
-                RateLimitBucket::from_addr(remote_address.ip()),
-                Instant::now(),
-            );
-            drop(failures);
-            write_frame(
-                &mut send,
-                &AuthWelcome {
-                    accepted: false,
-                    session_id: String::new(),
-                    message: "Incorrect room password".into(),
-                    resume_token: None,
-                    server_proof: None,
-                },
-            )
-            .await?;
+            reservation.finish_password_failure(Instant::now());
+            reject_after_challenge(&connection, &mut send, "Incorrect room password").await;
             bail!("room password authentication failed for {remote_address}");
         }
+        reservation.finish_password_success();
         let build_check = {
             let policy = self.host_game_build_policy.read().await;
             game_build_allowed(&policy, hello.game_build.as_ref())
         };
         if let Err(reason) = build_check {
-            write_frame(
-                &mut send,
-                &AuthWelcome {
-                    accepted: false,
-                    session_id: String::new(),
-                    message: reason.clone(),
-                    resume_token: None,
-                    server_proof: None,
-                },
-            )
-            .await?;
-            send.finish()?;
-            // Keep one connection handle alive long enough for the peer to
-            // receive the structured AuthWelcome. Dropping the last handle
-            // immediately can collapse a useful mismatch into "connection
-            // lost" on fast local links.
-            let rejected_connection = connection.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                rejected_connection.close(1u32.into(), reason.as_bytes());
-            });
+            reject_after_challenge(&connection, &mut send, &reason).await;
             return Ok(());
         }
-        self.password_failures
-            .write()
-            .await
-            .remove(&RateLimitBucket::from_addr(remote_address.ip()));
+        self.password_rate_limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .failures
+            .remove(&bucket);
         let (session_id, resume_token) = if let Some(token) = hello.resume_token.as_ref() {
             let session = self.resume_sessions.read().await.get(token).cloned();
             if let Some(session) = session {
-                if self.peer_connections.read().await.contains_key(&session) {
-                    write_frame(
-                        &mut send,
-                        &AuthWelcome {
-                            accepted: false,
-                            session_id: String::new(),
-                            message: "This room session is already connected".into(),
-                            resume_token: None,
-                            server_proof: None,
-                        },
-                    )
-                    .await?;
-                    bail!("duplicate resume attempt for {session}");
-                }
+                // The client proved both the room password and the opaque
+                // session resume token. Supersede any stale connection that
+                // has not hit idle timeout yet instead of deadlocking the
+                // 30-second reconnect window.
                 (session, token.clone())
             } else {
                 (Uuid::new_v4().to_string(), random_resume_token())
@@ -884,16 +975,19 @@ impl NetworkHub {
         )
         .await?;
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTGOING_QUEUE_CAPACITY);
-        self.peers
-            .write()
-            .await
-            .insert(session_id.clone(), outgoing_tx);
-        self.peer_connections
-            .write()
-            .await
-            .insert(session_id.clone(), connection.clone());
-        self.spawn_writer(send, outgoing_rx);
-        self.spawn_reader(session_id.clone(), recv, connection);
+        let superseded_connection = {
+            let mut peer_conns = self.peer_connections.write().await;
+            let mut peers = self.peers.write().await;
+            peers.insert(session_id.clone(), outgoing_tx);
+            peer_conns.insert(session_id.clone(), connection.clone())
+        };
+        self.spawn_writer(send, outgoing_rx, connection.clone());
+        self.spawn_reader(session_id.clone(), recv, connection.clone(), true);
+        if let Some(previous) = superseded_connection {
+            if previous.stable_id() != connection.stable_id() {
+                previous.close(1u32.into(), b"Session superseded by reconnect");
+            }
+        }
         let _ = self
             .events
             .send(NetworkEvent::Authenticated {
@@ -907,14 +1001,20 @@ impl NetworkHub {
         Ok(())
     }
 
-    fn spawn_writer(&self, mut send: SendStream, mut outgoing: mpsc::Receiver<Envelope>) {
+    fn spawn_writer(
+        &self,
+        mut send: SendStream,
+        mut outgoing: mpsc::Receiver<Envelope>,
+        connection: Connection,
+    ) {
         let events = self.events.clone();
         tokio::spawn(async move {
             while let Some(envelope) = outgoing.recv().await {
                 if let Err(error) = write_frame(&mut send, &envelope).await {
-                    let _ = events
-                        .send(NetworkEvent::Diagnostic(error.to_string()))
-                        .await;
+                    let _ = events.try_send(NetworkEvent::Diagnostic(error.to_string()));
+                    if connection.close_reason().is_none() {
+                        connection.close(1u32.into(), b"Control stream write failed");
+                    }
                     break;
                 }
             }
@@ -922,14 +1022,24 @@ impl NetworkHub {
         });
     }
 
-    fn spawn_reader(&self, session_id: String, mut recv: RecvStream, connection: Connection) {
+    fn spawn_reader(
+        &self,
+        session_id: String,
+        mut recv: RecvStream,
+        connection: Connection,
+        hosting: bool,
+    ) {
         let events = self.events.clone();
         let peers = self.peers.clone();
         let peer_connections = self.peer_connections.clone();
+        let server_writer = self.server_writer.clone();
+        let server_connection = self.server_connection.clone();
         let incoming_transfer_authorizations = self.incoming_transfer_authorizations.clone();
+        let stable_id = connection.stable_id();
         tokio::spawn(async move {
             let reliable_events = events.clone();
             let reliable_session = session_id.clone();
+            let reliable_connection = connection.clone();
             let reliable = tokio::spawn(async move {
                 loop {
                     match read_frame::<Envelope>(&mut recv).await {
@@ -947,9 +1057,18 @@ impl NetworkHub {
                                     "Incompatible control message".into(),
                                 ))
                                 .await;
+                            if reliable_connection.close_reason().is_none() {
+                                reliable_connection
+                                    .close(1u32.into(), b"Incompatible control message");
+                            }
                             break;
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            if reliable_connection.close_reason().is_none() {
+                                reliable_connection.close(1u32.into(), b"Control stream closed");
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -1067,40 +1186,130 @@ impl NetworkHub {
             while let Ok(bytes) = connection.read_datagram().await {
                 match RenderSample::decode(&bytes) {
                     Ok(sample) => {
-                        let _ = events
-                            .send(NetworkEvent::RenderSample {
-                                session_id: session_id.clone(),
-                                sample,
-                            })
-                            .await;
+                        let _ = events.try_send(NetworkEvent::RenderSample {
+                            session_id: session_id.clone(),
+                            sample,
+                        });
                     }
                     Err(error) => {
-                        let _ = events
-                            .send(NetworkEvent::Diagnostic(error.to_string()))
-                            .await;
+                        let _ = events.try_send(NetworkEvent::Diagnostic(error.to_string()));
                     }
                 }
             }
             reliable.abort();
             transfers.abort();
-            peers.write().await.remove(&session_id);
-            peer_connections.write().await.remove(&session_id);
-            incoming_transfer_authorizations
-                .write()
-                .await
-                .retain(|(authorized_session, _), _| authorized_session != &session_id);
-            let reason = match connection.close_reason() {
-                Some(quinn::ConnectionError::ApplicationClosed(close)) => {
-                    String::from_utf8_lossy(&close.reason).into_owned()
+            let still_current = if hosting {
+                let mut peer_conns = peer_connections.write().await;
+                if peer_conns
+                    .get(&session_id)
+                    .is_some_and(|current| current.stable_id() == stable_id)
+                {
+                    peer_conns.remove(&session_id);
+                    peers.write().await.remove(&session_id);
+                    incoming_transfer_authorizations
+                        .write()
+                        .await
+                        .retain(|(authorized_session, _), _| authorized_session != &session_id);
+                    true
+                } else {
+                    false
                 }
-                Some(error) => error.to_string(),
-                None => "QUIC connection closed".into(),
+            } else {
+                let mut server_conn = server_connection.write().await;
+                if server_conn
+                    .as_ref()
+                    .is_some_and(|current| current.stable_id() == stable_id)
+                {
+                    *server_conn = None;
+                    *server_writer.write().await = None;
+                    incoming_transfer_authorizations
+                        .write()
+                        .await
+                        .retain(|(authorized_session, _), _| authorized_session != &session_id);
+                    true
+                } else {
+                    false
+                }
             };
-            let _ = events
-                .send(NetworkEvent::Disconnected { session_id, reason })
-                .await;
+            if still_current {
+                let reason = match connection.close_reason() {
+                    Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                        String::from_utf8_lossy(&close.reason).into_owned()
+                    }
+                    Some(error) => error.to_string(),
+                    None => "QUIC connection closed".into(),
+                };
+                let _ = events
+                    .send(NetworkEvent::Disconnected { session_id, reason })
+                    .await;
+            }
         });
     }
+}
+
+async fn reject_with_frame<T: Serialize>(
+    connection: &Connection,
+    send: &mut SendStream,
+    frame: &T,
+    close_reason: &str,
+) {
+    if write_frame(send, frame).await.is_ok() {
+        let _ = send.finish();
+    }
+    // Keep one connection handle alive long enough for the peer to receive the
+    // structured rejection frame. Dropping the last handle immediately can
+    // collapse a clear rejection into "connection lost" on fast local links.
+    let rejected_connection = connection.clone();
+    let reason = close_reason.to_owned();
+    tokio::spawn(async move {
+        tokio::time::sleep(AUTH_REJECTION_FLUSH_DELAY).await;
+        rejected_connection.close(1u32.into(), reason.as_bytes());
+    });
+}
+
+async fn reject_before_challenge(connection: &Connection, send: &mut SendStream, reason: &str) {
+    reject_with_frame(
+        connection,
+        send,
+        &AuthChallenge {
+            version: PROTOCOL_VERSION,
+            room_modifiers_supported: true,
+            spake_message: String::new(),
+            nonce: String::new(),
+            certificate_sha256: String::new(),
+            error: Some(reason.to_owned()),
+        },
+        reason,
+    )
+    .await;
+}
+
+async fn reject_after_challenge(connection: &Connection, send: &mut SendStream, reason: &str) {
+    reject_with_frame(
+        connection,
+        send,
+        &AuthWelcome {
+            accepted: false,
+            session_id: String::new(),
+            message: reason.to_owned(),
+            resume_token: None,
+            server_proof: None,
+        },
+        reason,
+    )
+    .await;
+}
+
+fn configure_transport(transport: &mut quinn::TransportConfig) -> Result<()> {
+    transport.max_concurrent_bidi_streams(64u32.into());
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    transport.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(QUIC_MAX_IDLE_TIMEOUT)
+            .context("configure QUIC idle timeout")?,
+    ));
+    Ok(())
 }
 
 fn game_build_allowed(
@@ -1280,6 +1489,7 @@ fn evict_oldest_bucket(failures: &mut HashMap<RateLimitBucket, VecDeque<Instant>
     }
 }
 
+#[cfg(test)]
 fn password_attempt_allowed(
     failures: &mut HashMap<RateLimitBucket, VecDeque<Instant>>,
     bucket: RateLimitBucket,
@@ -1322,9 +1532,12 @@ fn insecure_client_config() -> Result<quinn::ClientConfig> {
         .dangerous()
         .with_custom_certificate_verifier(SkipServerVerification::new())
         .with_no_client_auth();
-    Ok(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(rustls_config)?,
-    )))
+    let mut client_config =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(rustls_config)?));
+    let mut transport = quinn::TransportConfig::default();
+    configure_transport(&mut transport)?;
+    client_config.transport_config(Arc::new(transport));
+    Ok(client_config)
 }
 
 #[derive(Debug)]
@@ -2114,5 +2327,368 @@ mod tests {
         invalid = valid;
         invalid.request_id.push('x');
         assert!(invalid.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn localhost_resolves_to_ipv4_and_ipv6_only_returns_clear_error() {
+        let resolved = resolve_ipv4_address("localhost:32145").await.unwrap();
+        assert_eq!(resolved, "127.0.0.1:32145".parse::<SocketAddr>().unwrap());
+
+        let uri_resolved = resolve_ipv4_address("bbt://localhost:32145?v=3")
+            .await
+            .unwrap();
+        assert_eq!(
+            uri_resolved,
+            "127.0.0.1:32145".parse::<SocketAddr>().unwrap()
+        );
+
+        let ipv6_error = resolve_ipv4_address("[::1]:32145")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ipv6_error.contains("IPv6"),
+            "expected IPv6-specific resolution error, got: {ipv6_error}"
+        );
+    }
+
+    #[test]
+    fn concurrent_in_flight_reservations_cannot_exceed_per_ip_password_limit() {
+        let now = Instant::now();
+        let bucket = RateLimitBucket::from_addr(IpAddr::from([198, 51, 100, 10]));
+        let mut limiter = PasswordRateLimiter::default();
+        for _ in 0..MAX_PASSWORD_FAILURES_PER_IP {
+            assert!(limiter.try_reserve(bucket, now));
+        }
+        assert!(
+            !limiter.try_reserve(bucket, now),
+            "6th concurrent handshake from the same IP must be rejected"
+        );
+
+        // One succeeds and releases its slot, allowing one more attempt.
+        limiter.release_in_flight(bucket);
+        assert!(limiter.try_reserve(bucket, now));
+        assert!(!limiter.try_reserve(bucket, now));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resuming_while_old_connection_is_still_open_supersedes_without_stale_disconnect() {
+        let (host_events_tx, mut host_events) = mpsc::channel(32);
+        let host = NetworkHub::new(host_events_tx);
+        let address = host.start_host(0, "correct horse".into()).await.unwrap();
+
+        let (client_a_events_tx, mut client_a_events) = mpsc::channel(16);
+        let client_a = NetworkHub::new(client_a_events_tx);
+        let session_a = client_a
+            .join(address, "correct horse", "Player", ParticipantRole::Player)
+            .await
+            .unwrap();
+        let resume_token = client_a.client_resume_token.read().await.clone().unwrap();
+
+        // Drain initial host Authenticated event.
+        let initial = tokio::time::timeout(Duration::from_secs(3), host_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            initial,
+            NetworkEvent::Authenticated {
+                ref session_id,
+                hosting: true,
+                ..
+            } if session_id == &session_a
+        ));
+
+        // Reconnect with the same resume token while client_a is still open on the host.
+        let (client_b_events_tx, _client_b_events) = mpsc::channel(16);
+        let client_b = NetworkHub::new(client_b_events_tx);
+        *client_b.client_resume_token.write().await = Some(resume_token);
+        let session_b = client_b
+            .join(address, "correct horse", "Player", ParticipantRole::Player)
+            .await
+            .unwrap();
+        assert_eq!(session_b, session_a);
+        assert_eq!(host.peer_count().await, 1);
+
+        // The stale connection must be closed with the supersede reason.
+        let stale_reason = loop {
+            if let NetworkEvent::Disconnected { reason, .. } =
+                tokio::time::timeout(Duration::from_secs(3), client_a_events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                break reason;
+            }
+        };
+        assert!(
+            stale_reason.contains("superseded"),
+            "unexpected stale close reason: {stale_reason}"
+        );
+
+        // Host must emit the new Authenticated event and must NOT emit a stale
+        // Disconnected event for the superseded session.
+        let mut saw_resumed_auth = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, host_events.recv()).await {
+            match event {
+                NetworkEvent::Authenticated {
+                    session_id,
+                    hosting: true,
+                    ..
+                } if session_id == session_a => saw_resumed_auth = true,
+                NetworkEvent::Disconnected { session_id, .. } if session_id == session_a => {
+                    panic!("stale connection teardown emitted Disconnected for superseded session");
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_resumed_auth);
+        assert_eq!(host.peer_count().await, 1);
+
+        // Verify the superseding connection is fully functional.
+        client_b
+            .broadcast(Envelope::new(
+                "client.ready",
+                1,
+                serde_json::json!({"ready": true}),
+            ))
+            .await;
+        let env = tokio::time::timeout(Duration::from_secs(3), host_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(env, NetworkEvent::Envelope { session_id, .. } if session_id == session_a)
+        );
+
+        client_a.shutdown().await;
+        client_b.shutdown().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wrong_password_protocol_mismatch_and_concurrent_burst_return_structured_errors() {
+        let (host_events_tx, _host_events) = mpsc::channel(64);
+        let host = NetworkHub::new(host_events_tx);
+        let address = host.start_host(0, "correct horse".into()).await.unwrap();
+
+        // Protocol v2 client receives an AuthChallenge error frame instead of a parse error.
+        let mut endpoint =
+            Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).unwrap();
+        endpoint.set_default_client_config(insecure_client_config().unwrap());
+        let connection = endpoint
+            .connect(address, "beatblock-online.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        write_frame(
+            &mut send,
+            &AuthHello {
+                version: 2,
+                room_modifiers_supported: true,
+                display_name: "OldClient".into(),
+                role: ParticipantRole::Player,
+                spake_message: BASE64.encode([0u8; 32]),
+                resume_token: None,
+                game_build: None,
+            },
+        )
+        .await
+        .unwrap();
+        let challenge: AuthChallenge = read_frame(&mut recv).await.unwrap();
+        assert!(
+            challenge
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("protocol v3")),
+            "expected structured protocol v3 error in AuthChallenge, got: {challenge:?}"
+        );
+        connection.close(0u32.into(), b"done");
+
+        // Launch more concurrent wrong-password attempts than the per-IP limit.
+        let mut handles = Vec::new();
+        for index in 0..10 {
+            let addr = address;
+            handles.push(tokio::spawn(async move {
+                let (tx, _rx) = mpsc::channel(4);
+                let client = NetworkHub::new(tx);
+                let result = client
+                    .join(
+                        addr,
+                        "wrong password",
+                        &format!("Attacker{index}"),
+                        ParticipantRole::Player,
+                    )
+                    .await;
+                client.shutdown().await;
+                result.unwrap_err().to_string()
+            }));
+        }
+        let mut wrong_password_count = 0usize;
+        let mut rate_limited_count = 0usize;
+        for handle in handles {
+            let error = handle.await.unwrap();
+            if error.contains("Incorrect room password") {
+                wrong_password_count += 1;
+            } else if error.contains("Too many password attempts") {
+                rate_limited_count += 1;
+            } else {
+                panic!("unexpected rejection message: {error}");
+            }
+        }
+        assert!(
+            wrong_password_count <= MAX_PASSWORD_FAILURES_PER_IP,
+            "concurrent attempts bypassed rate limit: {wrong_password_count} reached password verification"
+        );
+        assert!(
+            rate_limited_count >= 5,
+            "expected excess concurrent attempts to be rate-limited, got {rate_limited_count}"
+        );
+        assert_eq!(wrong_password_count + rate_limited_count, 10);
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn commentator_datagram_fanout_continues_after_a_closed_peer() {
+        let (host_events_tx, _host_events) = mpsc::channel(32);
+        let host = NetworkHub::new(host_events_tx);
+        let address = host.start_host(0, "correct horse".into()).await.unwrap();
+
+        let (c1_tx, _c1_rx) = mpsc::channel(16);
+        let c1 = NetworkHub::new(c1_tx);
+        let s1 = c1
+            .join(
+                address,
+                "correct horse",
+                "Caster1",
+                ParticipantRole::Spectator,
+            )
+            .await
+            .unwrap();
+
+        let (c2_tx, mut c2_rx) = mpsc::channel(16);
+        let c2 = NetworkHub::new(c2_tx);
+        let s2 = c2
+            .join(
+                address,
+                "correct horse",
+                "Caster2",
+                ParticipantRole::Spectator,
+            )
+            .await
+            .unwrap();
+
+        // Close c1's server-side QUIC connection handle directly without removing
+        // it from peer_connections yet so send_datagram returns an error for s1.
+        if let Some(conn) = host.peer_connections.read().await.get(&s1).cloned() {
+            conn.close(1u32.into(), b"simulated drop");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let sample = RenderSample {
+            session_id: 7,
+            sequence: 99,
+            run_time_us: 123_456,
+            beat: 4.5,
+            paddle_angle: 1.25,
+            tap_mask: 1,
+            flags: 0,
+        };
+        host.send_render_sample_to(&[s1, s2], &sample)
+            .await
+            .unwrap();
+
+        let received = loop {
+            if let NetworkEvent::RenderSample { sample, .. } =
+                tokio::time::timeout(Duration::from_secs(3), c2_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                break sample;
+            }
+        };
+        assert_eq!(received.sequence, 99);
+        assert_eq!(received.session_id, 7);
+
+        c1.shutdown().await;
+        c2.shutdown().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn control_stream_eof_closes_quic_connection_instead_of_leaving_zombie() {
+        let (host_events_tx, mut host_events) = mpsc::channel(32);
+        let host = NetworkHub::new(host_events_tx);
+        let address = host.start_host(0, "correct horse".into()).await.unwrap();
+
+        let mut endpoint =
+            Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).unwrap();
+        endpoint.set_default_client_config(insecure_client_config().unwrap());
+        let connection = endpoint
+            .connect(address, "beatblock-online.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let observed_cert = peer_certificate_sha256(&connection).unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let (spake, client_msg) = Spake2::<Ed25519Group>::start_symmetric(
+            &Password::new(b"correct horse"),
+            &Identity::new(AUTH_IDENTITY),
+        );
+        write_frame(
+            &mut send,
+            &AuthHello {
+                version: PROTOCOL_VERSION,
+                room_modifiers_supported: true,
+                display_name: "HalfDead".into(),
+                role: ParticipantRole::Player,
+                spake_message: BASE64.encode(&client_msg),
+                resume_token: None,
+                game_build: None,
+            },
+        )
+        .await
+        .unwrap();
+        let challenge: AuthChallenge = read_frame(&mut recv).await.unwrap();
+        let server_msg = BASE64.decode(&challenge.spake_message).unwrap();
+        let nonce = BASE64.decode(&challenge.nonce).unwrap();
+        let key = spake.finish(&server_msg).unwrap();
+        let proof = auth_proof(
+            &key,
+            &client_msg,
+            &server_msg,
+            &nonce,
+            &observed_cert,
+            b"client",
+        )
+        .unwrap();
+        write_frame(&mut send, &AuthProof { proof }).await.unwrap();
+        let welcome: AuthWelcome = read_frame(&mut recv).await.unwrap();
+        assert!(welcome.accepted);
+
+        // Close ONLY the reliable control stream while keeping the QUIC connection open.
+        send.finish().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), connection.closed())
+            .await
+            .expect("host must close the QUIC connection when the control stream ends");
+        let disconnected = loop {
+            if let NetworkEvent::Disconnected { session_id, .. } =
+                tokio::time::timeout(Duration::from_secs(3), host_events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                break session_id;
+            }
+        };
+        assert_eq!(disconnected, welcome.session_id);
+        assert_eq!(host.peer_count().await, 0);
+
+        host.shutdown().await;
     }
 }

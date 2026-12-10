@@ -143,11 +143,12 @@ impl RoomEngine {
             .iter_mut()
             .find(|participant| participant.session_id == session_id)
         {
-            if participant.connected {
+            if participant.connected && participant.session_id == self.snapshot.host_session_id {
                 bail!("this room session is already connected");
             }
             // The network layer only reuses a session id after proving the
-            // opaque resume token issued during the original PAKE exchange.
+            // opaque resume token issued during the original PAKE exchange,
+            // superseding any stale QUIC transport that has not yet timed out.
             participant.connected = true;
             participant.ready = participant.role == ParticipantRole::Spectator;
             true

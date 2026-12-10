@@ -67,11 +67,15 @@ fn load_config(data_dir: &std::path::Path) -> CompanionConfig {
         &data_dir.join("install-manifest.json"),
         MAX_INSTALL_MANIFEST_BYTES,
     ) {
-        if config.game_directory.is_none() {
-            config.game_directory = manifest
-                .get("gameDirectory")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        if let Some(game_directory) = manifest
+            .get("gameDirectory")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty() && !value.contains('\0') && value.chars().count() <= 32_767
+            })
+        {
+            config.game_directory = Some(game_directory.to_owned());
         }
         config.firewall_installed = manifest
             .get("firewallInstalled")
@@ -131,7 +135,7 @@ fn main() -> Result<()> {
     )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(4)
+        .max_blocking_threads(8)
         .enable_all()
         .thread_name("bbt-runtime")
         .build()?;
@@ -220,16 +224,18 @@ fn main() -> Result<()> {
         let mut room_tick = false;
         let mut last_disconnect_scan = tokio::time::Instant::now();
         let mut room_retry_at = tokio::time::Instant::now();
-        let mut last_room_warning = tokio::time::Instant::now() - Duration::from_secs(5);
+        let mut last_room_warning: Option<tokio::time::Instant> = None;
         loop {
             tick.tick().await;
             room_tick = !room_tick;
             if room_tick && tokio::time::Instant::now() >= room_retry_at {
                 if let Err(error) = persistence_state.flush_room_updates().await {
                     room_retry_at = tokio::time::Instant::now() + Duration::from_millis(250);
-                    if last_room_warning.elapsed() >= Duration::from_secs(5) {
+                    if last_room_warning
+                        .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                    {
                         tracing::warn!(%error, "coalesced room publication failed");
-                        last_room_warning = tokio::time::Instant::now();
+                        last_room_warning = Some(tokio::time::Instant::now());
                     }
                 }
             }
@@ -275,10 +281,11 @@ fn main() -> Result<()> {
             tracing::warn!(%error, "final room publication failed");
         }
         let storage = state.storage.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || storage.flush_pending_events())
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || storage.flush_pending_events_blocking())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
         {
             tracing::warn!(%error, "final journal storage batch failed");
         }
@@ -445,6 +452,40 @@ mod tests {
             read_json_bounded::<Value>(&path, MAX_RUNTIME_CONFIG_BYTES),
             Some(serde_json::json!({"ok": true}))
         );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn load_config_prefers_updated_game_directory_from_install_manifest() {
+        let directory = temporary("manifest-game-dir");
+        std::fs::create_dir_all(&directory).unwrap();
+        let persisted = CompanionConfig {
+            game_directory: Some(r"C:\Old\Beatblock".into()),
+            ..CompanionConfig::default()
+        };
+        std::fs::write(
+            directory.join("config.json"),
+            serde_json::to_vec(&persisted).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("install-manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "gameDirectory": r"D:\Moved\Beatblock",
+                "firewallInstalled": true,
+                "firewallPublic": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_config(&directory);
+        assert_eq!(
+            loaded.game_directory.as_deref(),
+            Some(r"D:\Moved\Beatblock")
+        );
+        assert!(loaded.firewall_installed);
+        assert!(loaded.firewall_public);
         let _ = std::fs::remove_dir_all(directory);
     }
 }
