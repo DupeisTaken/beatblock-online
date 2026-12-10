@@ -1,13 +1,17 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  AudioIsolationStateSchema,
   calculateAccuracy,
   BroadcastPlanSchema,
   ChartTransferOfferSchema,
   ClientHelloSchema,
+  CommentatorMirrorStatusSchema,
   decodeRenderDatagram,
   EMPTY_TOTALS,
   encodeRenderDatagram,
   isEnvelope,
+  ParticipantSchema,
   PROTOCOL_VERSION,
   rankPlayers,
   RoomSnapshotSchema,
@@ -137,8 +141,13 @@ describe('Beatblock score derivation', () => {
     expect(calculateAccuracy({ currentMaxHits: 100, misses: 1, barelies: 0 })).toBe(99);
   });
 
-  it('floors to two decimal places', () => {
+  it('floors to two decimal places without floating-point truncation of exact ratios', () => {
     expect(calculateAccuracy({ currentMaxHits: 3, misses: 1, barelies: 0 })).toBe(66.66);
+    expect(calculateAccuracy({ currentMaxHits: 100, misses: 43, barelies: 0 })).toBe(57);
+    expect(calculateAccuracy({ currentMaxHits: 100, misses: 42, barelies: 0 })).toBe(58);
+    expect(calculateAccuracy({ currentMaxHits: 100, misses: 71, barelies: 0 })).toBe(29);
+    expect(calculateAccuracy({ currentMaxHits: 200, misses: 86, barelies: 0 })).toBe(57);
+    expect(calculateAccuracy({ currentMaxHits: 100, misses: 150, barelies: 0 })).toBe(0);
   });
 
   it('ranks by accuracy, progress, max combo, then name', () => {
@@ -310,5 +319,52 @@ describe('Beatblock score derivation', () => {
     expect(Value.Check(ChartTransferOfferSchema, { ...offer, compressedBytes: offer.size })).toBe(
       false,
     );
+  });
+
+  it('exports all v3 schemas and accepts omitted optional wire fields', () => {
+    expect(
+      Value.Check(CommentatorMirrorStatusSchema, {
+        enabled: false,
+        healthySlots: 0,
+        updatedAtMs: 0,
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(AudioIsolationStateSchema, {
+        status: 'muted',
+        muted: true,
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(ParticipantSchema, {
+        sessionId: 'p1',
+        displayName: 'Player',
+        role: 'player',
+        admitted: true,
+        connected: true,
+        ready: true,
+        verified: true,
+        progress: 0.5,
+        accuracy: 99.5,
+        setTotal: 99.5,
+        totals: { ...EMPTY_TOTALS, maxHits: 100 },
+        validity: 'valid',
+        lastSequence: 12,
+        commentatorAccess: false,
+      }),
+    ).toBe(true);
+
+    const generated = JSON.parse(
+      readFileSync(new URL('../schemas/v3/protocol.json', import.meta.url), 'utf8'),
+    ) as { $defs: Record<string, unknown> };
+    for (const defName of [
+      'RunStarted',
+      'RunInvalid',
+      'RunFinished',
+      'ValidityChecksCommand',
+      'AudioIsolationState',
+    ]) {
+      expect(generated.$defs[defName]).toBeDefined();
+    }
   });
 });
