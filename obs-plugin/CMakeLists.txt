@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(beatblock-online-obs VERSION 0.2.0 LANGUAGES C)
+project(beatblock-online-obs VERSION 0.3.1 LANGUAGES C)
 
 find_package(libobs REQUIRED)
 add_library(beatblock-online-obs MODULE src/plugin.c)

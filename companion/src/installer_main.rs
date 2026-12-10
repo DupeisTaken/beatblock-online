@@ -34,6 +34,9 @@ struct Args {
     firewall_public: bool,
     #[arg(long)]
     repair_now: bool,
+    /// Open the installer GUI directly to the Uninstall confirmation dialog.
+    #[arg(long)]
+    uninstall: bool,
     #[arg(long)]
     uninstall_now: bool,
     #[arg(long)]
@@ -118,6 +121,7 @@ fn run(args: Args) -> Result<()> {
     let requested = [
         args.install_now,
         args.repair_now,
+        args.uninstall,
         args.uninstall_now,
         args.restore_now,
     ]
@@ -214,6 +218,9 @@ fn run(args: Args) -> Result<()> {
             });
             Ok(())
         });
+    }
+    if args.uninstall {
+        return gui::run_uninstall(data_dir);
     }
     gui::run(data_dir)
 }
@@ -319,5 +326,20 @@ mod tests {
         .unwrap();
         assert_eq!(args.cleanup_update, Some(update_id));
         assert_eq!(args.cleanup_parent, Some(42));
+    }
+
+    #[test]
+    fn interactive_uninstall_flag_parses_and_stays_distinct_from_headless_uninstall() {
+        let args = Args::try_parse_from(["installer", "--uninstall"]).unwrap();
+        assert!(args.uninstall);
+        assert!(!args.uninstall_now);
+
+        let headless = Args::try_parse_from(["installer", "--uninstall-now"]).unwrap();
+        assert!(!headless.uninstall);
+        assert!(headless.uninstall_now);
+
+        let conflicting =
+            Args::try_parse_from(["installer", "--uninstall", "--uninstall-now"]).unwrap();
+        assert!(run(conflicting).is_err());
     }
 }

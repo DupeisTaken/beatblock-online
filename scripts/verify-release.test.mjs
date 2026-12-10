@@ -23,6 +23,8 @@ test('release version metadata and generated asset names stay aligned', async ()
     cargoManifest,
     cargoLock,
     modCore,
+    beatblockPlusModText,
+    obsCmake,
     packageScript,
     modTest,
     uiHarness,
@@ -33,6 +35,8 @@ test('release version metadata and generated asset names stay aligned', async ()
     readFile(resolve(root, 'companion/Cargo.toml'), 'utf8'),
     readFile(resolve(root, 'companion/Cargo.lock'), 'utf8'),
     readFile(resolve(root, 'mod/shared/bbt/core.lua'), 'utf8'),
+    readFile(resolve(root, 'mod/beatblock-plus/mod.json'), 'utf8'),
+    readFile(resolve(root, 'obs-plugin/CMakeLists.txt'), 'utf8'),
     readFile(resolve(root, 'scripts/package-mods.mjs'), 'utf8'),
     readFile(resolve(root, 'scripts/test-mod.mjs'), 'utf8'),
     readFile(resolve(root, 'tests/ui-harness/main.lua'), 'utf8'),
@@ -40,7 +44,9 @@ test('release version metadata and generated asset names stay aligned', async ()
   ]);
   const rootPackage = JSON.parse(rootPackageText);
   const protocolPackage = JSON.parse(protocolPackageText);
+  const beatblockPlusMod = JSON.parse(beatblockPlusModText);
   const version = rootPackage.version;
+  const numericVersion = version.replace(/-.*$/, '');
 
   assert.match(version, /^\d+\.\d+\.\d+(?:-(?:alpha|beta)\.\d+)?$/);
   assert.equal(protocolPackage.version, version);
@@ -52,6 +58,11 @@ test('release version metadata and generated asset names stay aligned', async ()
     version,
   );
   assert.equal(modCore.match(/version = '([^']+)'/)?.[1], version);
+  assert.equal(beatblockPlusMod.version, version);
+  assert.equal(
+    obsCmake.match(/project\(beatblock-online-obs VERSION (\d+\.\d+\.\d+)/)?.[1],
+    numericVersion,
+  );
 
   // Build, validation, UI fixtures, and operator docs must all identify the
   // same release version or a local build can silently publish mixed-version files.
@@ -212,6 +223,7 @@ test('hosted workflows preserve source-only and artifact-backed test boundaries'
     'embedded_obs_source_is_a_real_module_with_required_exports',
     'full_standalone_install_repair_restore_and_uninstall_round_trip',
     'move_installation_and_adapter_detection_are_exclusive',
+    'portable_obs_uses_selected_local_plugin_layout',
     'verified_obs_component_does_not_report_a_stale_failure',
   ]) {
     assert.match(ci, new RegExp(`--skip ${testName}`));
@@ -284,7 +296,16 @@ test('hosted workflows pin third-party actions and isolate release publication',
   assert.match(release, /actions\/attest-build-provenance@[0-9a-f]{40}/);
   assert.match(release, /- '\[0-9\]\*\.\[0-9\]\*\.\[0-9\]\*'/);
   assert.doesNotMatch(release, /- 'v\*'/);
-  assert.match(release, /name: beatblock-online-v\$\{\{ github\.ref_name \}\}/);
+  assert.doesNotMatch(
+    buildJob,
+    /name: beatblock-online-v\$\{\{ github\.ref_name \}\}/,
+    'manual workflow_dispatch on branches with slashes must not pass raw ref_name into upload-artifact',
+  );
+  assert.match(
+    buildJob,
+    /startsWith\(github\.ref, 'refs\/tags\/'\).*format\('beatblock-online-v\{0\}', github\.ref_name\).*github\.run_id/,
+  );
+  assert.match(publishJob, /name: beatblock-online-v\$\{\{ github\.ref_name \}\}/);
   assert.match(
     publishJob,
     /release_notes="\$GITHUB_WORKSPACE\/docs\/releases\/v\$\{GITHUB_REF_NAME\}\.md"/,

@@ -100,6 +100,13 @@ pub struct PreparedUpdate {
     pub receipt_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptValidationMode {
+    ParentStaging,
+    FinalizerChild,
+    PromotedLaunch,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UpdateReceipt {
     update_id: Uuid,
@@ -172,7 +179,11 @@ pub fn prepare_update(data_dir: &Path) -> Result<PreparedUpdate> {
 
 pub fn launch_finalizer(prepared: &PreparedUpdate, data_dir: &Path) -> Result<()> {
     ensure_self_update_allowed()?;
-    let receipt = read_and_validate_receipt(data_dir, &prepared.receipt_path, false)?;
+    let receipt = read_and_validate_receipt(
+        data_dir,
+        &prepared.receipt_path,
+        ReceiptValidationMode::ParentStaging,
+    )?;
     validate_staged_binary(
         &receipt.staged_path,
         &receipt.expected_version,
@@ -202,7 +213,11 @@ pub fn launch_finalizer(prepared: &PreparedUpdate, data_dir: &Path) -> Result<()
 
 pub fn finalize_update(data_dir: &Path, receipt_path: &Path) -> Result<PathBuf> {
     ensure_self_update_allowed()?;
-    let receipt = read_and_validate_receipt(data_dir, receipt_path, true)?;
+    let receipt = read_and_validate_receipt(
+        data_dir,
+        receipt_path,
+        ReceiptValidationMode::FinalizerChild,
+    )?;
     wait_for_process_exit(receipt.parent_pid)?;
     // Revalidate every parent after waiting for the old process. The receipt
     // cannot be used to swap a symlink into place during that window.
@@ -253,7 +268,7 @@ fn reject_elevated_self_update(elevated: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn process_is_elevated() -> Result<bool> {
+pub(crate) fn process_is_elevated() -> Result<bool> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
@@ -282,7 +297,7 @@ fn process_is_elevated() -> Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn process_is_elevated() -> Result<bool> {
+pub(crate) fn process_is_elevated() -> Result<bool> {
     Ok(false)
 }
 
@@ -291,7 +306,11 @@ pub fn acknowledge_update_ready(data_dir: &Path, update_id: Uuid, ready_token: &
     let receipt_path = data_dir
         .join("updates/receipts")
         .join(format!("{update_id}.json"));
-    let receipt = read_and_validate_receipt(data_dir, &receipt_path, false)?;
+    let receipt = read_and_validate_receipt(
+        data_dir,
+        &receipt_path,
+        ReceiptValidationMode::PromotedLaunch,
+    )?;
     if receipt.update_id != update_id {
         bail!("update readiness ID does not match its receipt");
     }
@@ -544,6 +563,35 @@ fn stage_release(
     parent_pid: u32,
 ) -> Result<PreparedUpdate> {
     let client = update_client()?;
+    let installer_bytes = download_asset(&client, &release.installer, MAX_INSTALLER_BYTES)
+        .context("download installer update")?;
+    let checksums = download_asset(&client, &release.checksums, MAX_CHECKSUM_BYTES)
+        .context("download release checksums")?;
+    let github_digest = release
+        .installer
+        .sha256
+        .as_deref()
+        .context("installer asset has no GitHub SHA-256 digest")?;
+    stage_verified_release(
+        data_dir,
+        &release.version,
+        &installer_bytes,
+        github_digest,
+        &checksums,
+        parent_pid,
+        true,
+    )
+}
+
+fn stage_verified_release(
+    data_dir: &Path,
+    version: &Version,
+    installer_bytes: &[u8],
+    github_digest: &str,
+    checksums: &[u8],
+    parent_pid: u32,
+    check_reported_version: bool,
+) -> Result<PreparedUpdate> {
     let update_id = Uuid::new_v4();
     let updates_root = data_dir.join("updates");
     let staged_root = updates_root.join("staged");
@@ -560,24 +608,20 @@ fn stage_release(
         armed: true,
     };
 
-    let installer_bytes = download_asset(&client, &release.installer, MAX_INSTALLER_BYTES)
-        .context("download installer update")?;
-    let checksums = download_asset(&client, &release.checksums, MAX_CHECKSUM_BYTES)
-        .context("download release checksums")?;
-    let github_digest = release
-        .installer
-        .sha256
-        .as_deref()
-        .context("installer asset has no GitHub SHA-256 digest")?;
-    let computed = verify_installer_hashes(&installer_bytes, github_digest, &checksums)?;
+    let computed = verify_installer_hashes(installer_bytes, github_digest, checksums)?;
 
     let staged_path = staged_dir.join(INSTALLER_ASSET);
-    write_new_file(&staged_path, &installer_bytes)?;
-    validate_staged_binary(&staged_path, &release.version.to_string(), &computed, true)?;
+    write_new_file(&staged_path, installer_bytes)?;
+    validate_staged_binary(
+        &staged_path,
+        &version.to_string(),
+        &computed,
+        check_reported_version,
+    )?;
     let managed_destination = data_dir.join("installer").join(INSTALLER_ASSET);
     let receipt = UpdateReceipt {
         update_id,
-        expected_version: release.version.to_string(),
+        expected_version: version.to_string(),
         expected_sha256: computed,
         staged_path,
         managed_destination,
@@ -586,9 +630,13 @@ fn stage_release(
     let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
     write_new_file(&receipt_path, &receipt_bytes)?;
     // Validate the complete on-disk handoff before executing it.
-    read_and_validate_receipt(data_dir, &receipt_path, false)?;
+    read_and_validate_receipt(
+        data_dir,
+        &receipt_path,
+        ReceiptValidationMode::ParentStaging,
+    )?;
     let prepared = PreparedUpdate {
-        version: release.version.clone(),
+        version: version.clone(),
         receipt_path,
     };
     cleanup.armed = false;
@@ -800,7 +848,7 @@ fn create_managed_directory(path: &Path) -> Result<()> {
 fn read_and_validate_receipt(
     data_dir: &Path,
     receipt_path: &Path,
-    require_current_staged_exe: bool,
+    mode: ReceiptValidationMode,
 ) -> Result<UpdateReceipt> {
     let metadata = fs::symlink_metadata(receipt_path).context("inspect update receipt")?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -811,13 +859,25 @@ fn read_and_validate_receipt(
     }
     let bytes = fs::read(receipt_path).context("read update receipt")?;
     let receipt: UpdateReceipt = serde_json::from_slice(&bytes).context("parse update receipt")?;
+    let require_current_staged_exe = matches!(mode, ReceiptValidationMode::FinalizerChild);
     validate_receipt_paths(data_dir, receipt_path, &receipt, require_current_staged_exe)?;
     Version::parse(&receipt.expected_version).context("receipt version is invalid")?;
     validate_sha256(&receipt.expected_sha256)?;
-    if receipt.parent_pid == 0 || receipt.parent_pid == std::process::id() {
+    validate_receipt_parent_pid(receipt.parent_pid, mode)?;
+    Ok(receipt)
+}
+
+fn validate_receipt_parent_pid(parent_pid: u32, mode: ReceiptValidationMode) -> Result<()> {
+    let current_pid = std::process::id();
+    let valid = match mode {
+        ReceiptValidationMode::ParentStaging => parent_pid != 0 && parent_pid == current_pid,
+        ReceiptValidationMode::FinalizerChild => parent_pid != 0 && parent_pid != current_pid,
+        ReceiptValidationMode::PromotedLaunch => parent_pid != 0,
+    };
+    if !valid {
         bail!("receipt parent process is invalid");
     }
-    Ok(receipt)
+    Ok(())
 }
 
 fn validate_receipt_paths(
@@ -1210,12 +1270,78 @@ mod tests {
         };
         let path = receipts.join(format!("{id}.json"));
         fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert!(read_and_validate_receipt(&root, &path, false).is_ok());
+        assert!(
+            read_and_validate_receipt(&root, &path, ReceiptValidationMode::PromotedLaunch).is_ok()
+        );
+        assert!(
+            read_and_validate_receipt(&root, &path, ReceiptValidationMode::ParentStaging).is_err()
+        );
+
+        receipt.parent_pid = std::process::id();
+        fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(
+            read_and_validate_receipt(&root, &path, ReceiptValidationMode::ParentStaging).is_ok()
+        );
+        assert!(
+            read_and_validate_receipt(&root, &path, ReceiptValidationMode::PromotedLaunch).is_ok()
+        );
 
         receipt.managed_destination = root.join("external-launcher.exe");
         fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert!(read_and_validate_receipt(&root, &path, false).is_err());
+        assert!(
+            read_and_validate_receipt(&root, &path, ReceiptValidationMode::ParentStaging).is_err()
+        );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stage_verified_release_accepts_current_process_id() {
+        let root = std::env::temp_dir().join(format!("bbt-stage-self-pid-{}", Uuid::new_v4()));
+        let bytes = fake_pe(b"verified-self-update");
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let sums = format!("{digest}  {INSTALLER_ASSET}\n");
+        let prepared = stage_verified_release(
+            &root,
+            &Version::new(1, 2, 3),
+            &bytes,
+            &digest,
+            sums.as_bytes(),
+            std::process::id(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(prepared.version, Version::new(1, 2, 3));
+        assert!(prepared.receipt_path.is_file());
+        let receipt = read_and_validate_receipt(
+            &root,
+            &prepared.receipt_path,
+            ReceiptValidationMode::ParentStaging,
+        )
+        .unwrap();
+        assert_eq!(receipt.parent_pid, std::process::id());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn receipt_parent_pid_validation_enforces_lifecycle_modes() {
+        let current = std::process::id();
+        let other = current.saturating_add(1);
+
+        assert!(validate_receipt_parent_pid(current, ReceiptValidationMode::ParentStaging).is_ok());
+        assert!(validate_receipt_parent_pid(other, ReceiptValidationMode::ParentStaging).is_err());
+        assert!(validate_receipt_parent_pid(0, ReceiptValidationMode::ParentStaging).is_err());
+
+        assert!(validate_receipt_parent_pid(other, ReceiptValidationMode::FinalizerChild).is_ok());
+        assert!(
+            validate_receipt_parent_pid(current, ReceiptValidationMode::FinalizerChild).is_err()
+        );
+        assert!(validate_receipt_parent_pid(0, ReceiptValidationMode::FinalizerChild).is_err());
+
+        assert!(validate_receipt_parent_pid(other, ReceiptValidationMode::PromotedLaunch).is_ok());
+        assert!(
+            validate_receipt_parent_pid(current, ReceiptValidationMode::PromotedLaunch).is_ok()
+        );
+        assert!(validate_receipt_parent_pid(0, ReceiptValidationMode::PromotedLaunch).is_err());
     }
 
     #[test]

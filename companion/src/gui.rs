@@ -234,7 +234,7 @@ slint::slint! {
                         Button { text: root.primary-label; height: 46px; enabled: !root.busy && !root.game-running && root.install-state != "INVALID TARGET"; clicked => { root.install(); } }
                         HorizontalLayout { spacing: 8px;
                             Button { text: root.install-state == "READY" ? (root.game-running ? "Beatblock is running" : "Launch Beatblock") : "Repair"; enabled: !root.busy && !root.game-running && (root.install-state == "READY" || root.install-state == "REPAIR REQUIRED"); clicked => { if root.install-state == "READY" { root.launch(); } else { root.repair(); } } }
-                            Button { text: "Uninstall"; enabled: !root.busy && !root.game-running && !(root.obs-running && root.obs-managed) && (root.install-state == "READY" || root.install-state == "REPAIR REQUIRED"); clicked => { root.confirmation-kind = "uninstall"; root.dialog-confirmation = true; root.dialog-title = "Uninstall Beatblock Online?"; root.dialog-body = "The managed mod, runtime, firewall rule, and optional OBS source will be removed. Settings and history follow your Settings choice."; root.dialog-visible = true; } }
+                            Button { text: "Uninstall"; enabled: !root.busy && !root.game-running && !(root.obs-running && root.obs-managed) && (root.install-state == "READY" || root.install-state == "REPAIR REQUIRED"); clicked => { root.confirmation-kind = "uninstall"; root.dialog-confirmation = true; root.dialog-title = "Uninstall Beatblock Online?"; root.dialog-body = "The managed mod, runtime, firewall rule, and optional OBS source will be removed. Settings, API credentials, and match history are kept unless you check the box below."; root.dialog-visible = true; } }
                             Button { text: "Restore game files"; enabled: !root.busy && !root.game-running && (root.install-state == "READY" || root.install-state == "REPAIR REQUIRED"); clicked => { root.confirmation-kind = "restore"; root.dialog-confirmation = true; root.dialog-title = "Restore game files?"; root.dialog-body = "The BBT mod is removed and the preserved injector state is restored. You can reinstall later."; root.dialog-visible = true; } }
                         }
                     }
@@ -407,22 +407,67 @@ fn set_badge(window: &InstallerWindow, inspection: &TargetInspection) {
     );
     window.set_target_detail(inspection.message.clone().into());
     window.set_components(inspection_rows(inspection));
-    window.set_repairable_components(inspection.components.iter().any(|component| {
-        component.included == "Yes"
-            && matches!(
-                component.state,
-                ComponentState::Attention | ComponentState::Missing | ComponentState::Broken
-            )
-    }));
+    window.set_repairable_components(has_repairable_components(inspection));
+}
+
+fn has_repairable_components(inspection: &TargetInspection) -> bool {
+    if !inspection.valid
+        || inspection.managed_elsewhere.is_some()
+        || !matches!(
+            inspection.install_state.as_str(),
+            "READY" | "REPAIR REQUIRED"
+        )
+    {
+        return false;
+    }
+    inspection.repair_required
+        || inspection.components.iter().any(|component| {
+            let repairable_component = component.included == "Yes"
+                || (component.name == "Direct launch" && component.state == ComponentState::Broken)
+                || (component.name == "OBS video/audio plugin"
+                    && component.state == ComponentState::Broken);
+            repairable_component
+                && matches!(
+                    component.state,
+                    ComponentState::Attention | ComponentState::Missing | ComponentState::Broken
+                )
+        })
+}
+
+fn reset_empty_target(window: &InstallerWindow) {
+    let (empty_bg, empty_fg) = colors(ComponentState::NotInstalled);
+    let (invalid_bg, invalid_fg) = colors(ComponentState::Broken);
+    window.set_selected_path_caption("No folder selected".into());
+    window.set_build_label("NO FOLDER".into());
+    window.set_build_color(empty_bg);
+    window.set_build_text(empty_fg);
+    window.set_method_label("AUTOMATIC".into());
+    window.set_method_color(empty_bg);
+    window.set_method_text(empty_fg);
+    window.set_install_state("INVALID TARGET".into());
+    window.set_state_color(invalid_bg);
+    window.set_state_text(invalid_fg);
+    window.set_primary_label("Install / Update".into());
+    window.set_target_detail("Choose the folder containing Beatblock.exe.".into());
+    window.set_components(ModelRc::new(VecModel::from(Vec::<ComponentRow>::new())));
+    window.set_repairable_components(false);
+}
+
+fn append_log_entry(log: &mut String, message: &str) {
+    if log.len() > 48_000 {
+        let mut cut = log.len().saturating_sub(32_000);
+        while cut < log.len() && !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        *log = log.split_off(cut);
+    }
+    log.push_str(message);
+    log.push('\n');
 }
 
 fn append_log(window: &InstallerWindow, message: &str) {
     let mut log = window.get_log_text().to_string();
-    if log.len() > 48_000 {
-        log = log.split_off(log.len() - 32_000);
-    }
-    log.push_str(message);
-    log.push('\n');
+    append_log_entry(&mut log, message);
     window.set_log_text(log.into());
 }
 
@@ -483,11 +528,13 @@ fn terminal(
 
 fn refresh_selected(window: &InstallerWindow, installer: &Installer) {
     window.set_game_running(installer.beatblock_running().unwrap_or(true));
-    let path = PathBuf::from(window.get_game_path().as_str());
-    if path.as_os_str().is_empty() {
+    let value = window.get_game_path();
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        reset_empty_target(window);
         return;
     }
-    set_badge(window, &installer.inspect_target(&path));
+    set_badge(window, &installer.inspect_target(Path::new(trimmed)));
 }
 
 fn selected_obs_directory(window: &InstallerWindow) -> Option<PathBuf> {
@@ -550,7 +597,7 @@ fn selected_options(
         _ => None,
     };
     (
-        PathBuf::from(window.get_game_path().as_str()),
+        PathBuf::from(window.get_game_path().trim()),
         distribution,
         window.get_install_obs(),
         window.get_firewall_public(),
@@ -621,7 +668,16 @@ fn begin_install(
                 Err(error) => return Err(error),
             }
             let inspection = installer.inspect_target(&path);
-            if inspection.repair_required {
+            let only_obs_deferred = !install_obs
+                && inspection.repair_required
+                && inspection.components.iter().all(|component| {
+                    component.name == "OBS video/audio plugin"
+                        || !matches!(
+                            component.state,
+                            ComponentState::Missing | ComponentState::Broken
+                        )
+                });
+            if inspection.repair_required && !only_obs_deferred {
                 anyhow::bail!(
                     "post-install verification found required components that still need repair"
                 );
@@ -631,6 +687,8 @@ fn begin_install(
                 path.display(),
                 if install_obs {
                     " The OBS video and audio sources were installed and will load after OBS restarts."
+                } else if only_obs_deferred {
+                    " Close OBS and choose Repair Required Components to update the OBS video and audio sources."
                 } else {
                     ""
                 }
@@ -695,11 +753,30 @@ fn begin_installer_update(
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupMode {
+    Default,
+    Uninstall,
+}
+
+const UNINSTALL_CONFIRMATION_BODY: &str = "The managed mod, runtime, firewall rule, and optional OBS source will be removed. Settings, API credentials, and match history are kept unless you check the box below.";
+
 pub fn run(data_dir: PathBuf) -> Result<()> {
-    run_with_ready(data_dir, || Ok(()))
+    run_with_mode(data_dir, StartupMode::Default, || Ok(()))
+}
+
+pub fn run_uninstall(data_dir: PathBuf) -> Result<()> {
+    run_with_mode(data_dir, StartupMode::Uninstall, || Ok(()))
 }
 
 pub fn run_with_ready<F>(data_dir: PathBuf, ready: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    run_with_mode(data_dir, StartupMode::Default, ready)
+}
+
+fn run_with_mode<F>(data_dir: PathBuf, mode: StartupMode, ready: F) -> Result<()>
 where
     F: FnOnce() -> Result<()>,
 {
@@ -716,13 +793,12 @@ where
         .into(),
     );
     let installer = Arc::new(Installer::new(data_dir.clone()));
-    let status = installer.detect();
     if let Some(obs_directory) = installer.obs_directory() {
         window.set_obs_path(obs_directory.display().to_string().into());
     }
     refresh_all_status(&window, &installer);
     window.set_install_obs(
-        status.obs_plugin_present && window.get_obs_available() && !window.get_obs_running(),
+        installer.obs_plugin_managed() && window.get_obs_available() && !window.get_obs_running(),
     );
     if let Some((distribution, firewall_public)) = installer.installed_options() {
         window.set_install_method(match distribution {
@@ -734,6 +810,40 @@ where
     if let Some(path) = installer.initial_game_directory() {
         window.set_game_path(path.display().to_string().into());
         refresh_selected(&window, &installer);
+    }
+    if mode == StartupMode::Uninstall {
+        if installer.detect().installed {
+            if window.get_game_running() {
+                window.set_dialog_confirmation(false);
+                window.set_dialog_can_launch(false);
+                window.set_dialog_title("Close Beatblock before uninstalling".into());
+                window.set_dialog_body(
+                    "Beatblock is currently running. Close Beatblock, click Refresh game & OBS status, and then choose Uninstall.".into(),
+                );
+                window.set_dialog_visible(true);
+            } else if window.get_obs_running() && window.get_obs_managed() {
+                window.set_dialog_confirmation(false);
+                window.set_dialog_can_launch(false);
+                window.set_dialog_title("Close OBS Studio before uninstalling".into());
+                window.set_dialog_body(
+                    "OBS Studio is currently running and holds the managed Beatblock Online plugin. Close OBS Studio, click Refresh game & OBS status, and then choose Uninstall.".into(),
+                );
+                window.set_dialog_visible(true);
+            } else {
+                window.set_confirmation_kind("uninstall".into());
+                window.set_dialog_confirmation(true);
+                window.set_dialog_can_launch(false);
+                window.set_dialog_title("Uninstall Beatblock Online?".into());
+                window.set_dialog_body(UNINSTALL_CONFIRMATION_BODY.into());
+                window.set_dialog_visible(true);
+            }
+        } else {
+            window.set_dialog_confirmation(false);
+            window.set_dialog_can_launch(false);
+            window.set_dialog_title("Beatblock Online".into());
+            window.set_dialog_body("Beatblock Online is already uninstalled.".into());
+            window.set_dialog_visible(true);
+        }
     }
 
     {
@@ -778,11 +888,9 @@ where
     {
         let weak = window.as_weak();
         let installer = installer.clone();
-        window.on_path_edited(move |value| {
+        window.on_path_edited(move |_| {
             if let Some(window) = weak.upgrade() {
-                if Path::new(value.as_str()).is_dir() {
-                    refresh_selected(&window, &installer);
-                }
+                refresh_selected(&window, &installer);
             }
         });
     }
@@ -794,8 +902,8 @@ where
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let inspection =
-                installer.inspect_target(Path::new(window.get_game_path().as_str()));
+            let game_path = window.get_game_path();
+            let inspection = installer.inspect_target(Path::new(game_path.trim()));
             if let Some(previous) = inspection.managed_elsewhere {
                 window.set_confirmation_kind("move".into());
                 window.set_dialog_confirmation(true);
@@ -818,10 +926,13 @@ where
         let installer = installer.clone();
         let data = data_dir.clone();
         window.on_repair(move || {
-            if let Some(window) = weak.upgrade() {
+            let obs_directory = if let Some(window) = weak.upgrade() {
                 window.set_busy(true);
                 window.set_result_visible(false);
-            }
+                selected_obs_directory(&window)
+            } else {
+                None
+            };
             let w = weak.clone();
             let i = installer.clone();
             let data = data.clone();
@@ -832,11 +943,14 @@ where
                         "Required components are repaired in {}.",
                         m.game_directory.display()
                     )),
-                    Err(error) if needs_elevation(&error) => {
-                        elevate_simple(&data, "--repair-now", false, w.clone()).map(|_| {
-                            "Required components were repaired with administrator access.".into()
-                        })
-                    }
+                    Err(error) if needs_elevation(&error) => elevate_simple(
+                        &data,
+                        "--repair-now",
+                        false,
+                        obs_directory.as_deref(),
+                        w.clone(),
+                    )
+                    .map(|_| "Required components were repaired with administrator access.".into()),
                     Err(error) => Err(error),
                 };
                 terminal(w, "Repair complete", result, true);
@@ -866,12 +980,11 @@ where
                         let r = match first {
                             Ok(()) => Ok("Beatblock Online was removed.".into()),
                             Err(error) if needs_elevation(&error) => {
-                                elevate_simple(&data, "--uninstall-now", remove, w.clone()).map(
-                                    |_| {
+                                elevate_simple(&data, "--uninstall-now", remove, None, w.clone())
+                                    .map(|_| {
                                         "Beatblock Online was removed with administrator access."
                                             .into()
-                                    },
-                                )
+                                    })
                             }
                             Err(error) => Err(error),
                         };
@@ -891,9 +1004,11 @@ where
                                     .into())
                             }
                             Err(error) if needs_elevation(&error) => {
-                                elevate_simple(&data, "--restore-now", false, w.clone()).map(|_| {
-                                    "Game files were restored with administrator access.".into()
-                                })
+                                elevate_simple(&data, "--restore-now", false, None, w.clone()).map(
+                                    |_| {
+                                        "Game files were restored with administrator access.".into()
+                                    },
+                                )
                             }
                             Err(error) => Err(error),
                         };
@@ -922,7 +1037,7 @@ where
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let path = PathBuf::from(window.get_game_path().as_str());
+            let path = PathBuf::from(window.get_game_path().trim());
             window.set_busy(true);
             window.set_dialog_visible(false);
             let w = weak.clone();
@@ -1051,7 +1166,7 @@ where
 }
 
 fn quote_cli_value(value: &Path) -> String {
-    format!("\"{}\"", value.display())
+    crate::installer::quote_windows_path(value)
 }
 
 fn elevated_install_arguments(
@@ -1093,6 +1208,7 @@ fn elevate_simple(
     data_dir: &Path,
     flag: &str,
     remove_data: bool,
+    obs_directory: Option<&Path>,
     weak: slint::Weak<InstallerWindow>,
 ) -> Result<()> {
     let operation_file = data_dir.join(format!("operations/{}.json", uuid::Uuid::new_v4()));
@@ -1102,6 +1218,10 @@ fn elevate_simple(
     let mut arguments = format!("--data-dir {} {flag}", quote_cli_value(data_dir));
     if remove_data {
         arguments.push_str(" --remove-user-data");
+    }
+    if let Some(path) = obs_directory {
+        arguments.push_str(" --obs-dir ");
+        arguments.push_str(&quote_cli_value(path));
     }
     Installer::request_elevated_with_progress(&arguments, &operation_file, |event| {
         post_progress(weak.clone(), event)
@@ -1204,5 +1324,103 @@ mod tests {
         assert!(args.contains("--method beatblock-plus"));
         assert!(args.contains("--install-obs"));
         assert!(args.contains(r#"--obs-dir "D:\Portable Apps\obs-studio""#));
+    }
+
+    #[test]
+    fn elevated_arguments_double_trailing_backslashes_before_closing_quotes() {
+        let args = elevated_install_arguments(
+            Path::new(r"C:\Users\Player\App Data\BBT\"),
+            Some(Path::new(r"C:\Program Files\Beatblock\")),
+            Some(Distribution::Standalone),
+            true,
+            false,
+            Some(Path::new(r"D:\Portable Apps\obs-studio\")),
+        );
+        assert!(args.contains(r#"--data-dir "C:\Users\Player\App Data\BBT\\""#));
+        assert!(args.contains(r#"--game-dir "C:\Program Files\Beatblock\\""#));
+        assert!(args.contains("--install-obs"));
+        assert!(args.contains(r#"--obs-dir "D:\Portable Apps\obs-studio\\""#));
+    }
+
+    #[test]
+    fn append_log_entry_truncates_multibyte_utf8_without_panicking() {
+        // 3-byte UTF-8 characters ensure `log.len() - 32_000` lands inside a
+        // character boundary (48_003 - 32_000 = 16_003, 16_003 % 3 == 1).
+        let mut log = "…".repeat(16_001);
+        assert_eq!(log.len(), 48_003);
+        assert!(!log.is_char_boundary(log.len() - 32_000));
+        append_log_entry(&mut log, "finished");
+        assert!(log.ends_with("finished\n"));
+        assert!(log.len() <= 32_020);
+    }
+
+    #[test]
+    fn repairable_components_includes_broken_direct_launch_and_obs_plugin() {
+        use crate::installer::ComponentStatus;
+
+        let base_inspection =
+            |install_state: &str, repair_required: bool, components| TargetInspection {
+                game_directory: PathBuf::from(r"C:\Games\Beatblock"),
+                valid: true,
+                compatible_layout: true,
+                distribution: Distribution::Standalone,
+                install_state: install_state.into(),
+                managed_elsewhere: None,
+                repair_required,
+                components,
+                message: String::new(),
+            };
+
+        let broken_obs = base_inspection(
+            "REPAIR REQUIRED",
+            true,
+            vec![ComponentStatus {
+                name: "OBS video/audio plugin".into(),
+                state: ComponentState::Broken,
+                label: "Broken".into(),
+                included: "Conditional".into(),
+                details: "Installed files failed hash verification".into(),
+            }],
+        );
+        assert!(has_repairable_components(&broken_obs));
+
+        let broken_direct_launch = base_inspection(
+            "REPAIR REQUIRED",
+            true,
+            vec![ComponentStatus {
+                name: "Direct launch".into(),
+                state: ComponentState::Broken,
+                label: "Not configured".into(),
+                included: "Automatic".into(),
+                details: String::new(),
+            }],
+        );
+        assert!(has_repairable_components(&broken_direct_launch));
+
+        let optional_obs = base_inspection(
+            "READY",
+            false,
+            vec![ComponentStatus {
+                name: "OBS video/audio plugin".into(),
+                state: ComponentState::Optional,
+                label: "Optional".into(),
+                included: "Conditional".into(),
+                details: String::new(),
+            }],
+        );
+        assert!(!has_repairable_components(&optional_obs));
+
+        let not_installed = base_inspection(
+            "NOT INSTALLED",
+            false,
+            vec![ComponentStatus {
+                name: "Lovely injector".into(),
+                state: ComponentState::Missing,
+                label: "Missing".into(),
+                included: "Yes".into(),
+                details: String::new(),
+            }],
+        );
+        assert!(!has_repairable_components(&not_installed));
     }
 }
