@@ -161,7 +161,11 @@ for (const contract of [
   [online, 'BBT.startOnlineRuntime()'],
   [core, "BBT.command('runtime.session_end'"],
   [ipc, 'runtime-path.txt'],
-  [ipc, 'CreateProcessA'],
+  [ipc, 'CreateProcessW'],
+  [ipc, 'CreateFileW'],
+  [ipc, 'MultiByteToWideChar'],
+  [ipc, 'jsonString'],
+  [ipc, 'bbt_ipc_generation'],
   [ipc, 'beatblock-online-v3'],
   [ipc, 'runtime.disconnected'],
   [ipc, 'PeekNamedPipe'],
@@ -303,6 +307,19 @@ if (/executable_sha256|CERTIFIED_GAME_BUILDS/.test(compatibilitySource))
   throw new Error('Compatibility regressed to a per-executable maintenance allowlist');
 if (!core.includes("anchor.sent = BBT.send('render.anchor'"))
   throw new Error('First-note anchors do not retry after bounded IPC backpressure');
+if (
+  !core.includes('function BBT.applyRoomSnapshot(room)') ||
+  !core.includes('if message.payload.room then BBT.applyRoomSnapshot(message.payload.room) end') ||
+  !online.includes('if not completed and not changed then return false end')
+)
+  throw new Error(
+    'Reconnect snapshots cannot safely restore a lost chart verification/advance ACK',
+  );
+if (
+  !core.includes("os.getenv('BBT_RENDERER_FRAME_PATH')") ||
+  !core.includes("os.getenv('BBT_RENDERER_AUTOPLAY') == '1'")
+)
+  throw new Error('Core does not bootstrap both video renderers and audio-only Autoplay');
 if (ipc.includes('"version":2'))
   throw new Error('IPC worker still emits retired protocol-v2 local status envelopes');
 if (ipc.includes('launchCount >= 2'))
@@ -684,6 +701,9 @@ for (const contract of [
   'current.hits = math.max(current.hits, math.max(0, current.maxHits - current.misses))',
   'local final = resultsTotals(forceScore, scoreMax)',
   'emitScoreDelta(true, final)',
+  'local resultRunId = BBT.context.runId or false',
+  'if BBT.resultsReportedRunId == resultRunId then return end',
+  'BBT.resultsReportedRunId = resultRunId',
 ]) {
   if (!resultsBoundary.includes(contract))
     throw new Error(`Results terminal-score regression contract is missing ${contract}`);
@@ -693,6 +713,12 @@ if (
   resultsBoundary.indexOf("BBT.send('run.finished'")
 )
   throw new Error('Results completion is queued before its terminal score snapshot');
+const runStartBoundary = core.slice(
+  core.indexOf('if runReady and not BBT.wasRunReady then'),
+  core.indexOf('BBT.wasRunReady = runReady'),
+);
+if (!runStartBoundary.includes('BBT.resultsReportedRunId = nil'))
+  throw new Error('A new run does not reset the Results publication guard');
 if (
   !core.includes('local MAX_STANDARD_OUTBOUND = 480') ||
   !core.includes("['run.finished'] = true")
@@ -749,6 +775,52 @@ for (const handoff of [
 }
 if (core.includes('expectedMaxHits = 1'))
   throw new Error('Chart verification still contains the placeholder max-hit count');
+
+// Regression contracts for Lua mod core, Lovely hooks, IPC worker, and Beatblock+ parity.
+if (core.includes('ShellExecuteA') || ipc.includes('CreateProcessA'))
+  throw new Error('Win32 ANSI launchers remain in Lua mod; UTF-16 W-APIs are required');
+if (ipc.includes("string.format('%q'"))
+  throw new Error('IPC worker still uses Lua %q formatting instead of RFC 8259 JSON escaping');
+for (const [source, fragment] of [
+  [core, 'if BBT.context.sessionId ~= nil then'],
+  [core, "if not me or not me.admitted or me.role == 'spectator' then return false end"],
+  [core, 'local function mountExternalChart(packagePath, hash)'],
+  [core, 'local function populateLocalChartFromRuntime(payload)'],
+  [core, 'love.filesystem.mountFullPath'],
+  [core, "if type(message) ~= 'table' or type(message.payload) ~= 'table' then return end"],
+  [core, 'local function sanitizeJsonValue(value, seen)'],
+  [core, 'math.floor((numQuarters * 10000) / (4 * maxHits)) / 100'],
+  [core, 'BBT.runtimeStarting = false'],
+  [core, 'BBT.runtimeSnapshot.autoplayAudio = message.payload.autoplayAudio'],
+  [core, 'BBT.modConfig and BBT.modConfig.showConnectionIndicator == false'],
+  [core, 'local hasActiveRoomChart = BBT.lastLobby ~= nil and BBT.lastLobby.chart ~= nil'],
+  [
+    core,
+    'if BBT.disabled or BBT.sessionActive or (BBTRenderer and BBTRenderer.active) then return end',
+  ],
+  [core, 'bbt_ipc_generation'],
+  [core, 'ShellExecuteW'],
+  [core, 'CreateFileW'],
+  [core, 'MultiByteToWideChar'],
+  [dashboard, 'if context.chartVerified == false then'],
+  [online, 'BBT.context.playerName=displayName'],
+  [online, 'BBT.launching=false'],
+  [online, 'BBT.wasRunReady=false'],
+  [hooks, 'if BBT and not BBT.disabled then'],
+  [hooks, "cs.name ~= 'Game' and cs.name ~= 'Online'"],
+  [appState, '"expectedMaxHits": expected.expected_max_hits'],
+  [appState, '"expectedMaxHits": chart.expected_max_hits'],
+]) {
+  if (!source.includes(fragment))
+    throw new Error(`Lua/runtime regression contract is missing: ${fragment}`);
+}
+const beatblockPlusMain = await read('mod/beatblock-plus/main.lua');
+const beatblockPlusConfig = await read('mod/beatblock-plus/config.lua');
+if (
+  !beatblockPlusMain.includes('BBT.modConfig = mod and mod.config or nil') ||
+  !beatblockPlusConfig.includes('if BBT then BBT.modConfig = mod.config end')
+)
+  throw new Error('Beatblock+ adapter does not wire mod.config.showConnectionIndicator to BBT');
 
 for (const distribution of ['standalone', 'beatblock-plus']) {
   for (const file of [

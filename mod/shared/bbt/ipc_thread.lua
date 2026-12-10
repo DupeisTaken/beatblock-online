@@ -1,7 +1,12 @@
 -- Runs outside the gameplay loop. It owns all blocking IPC and process startup.
+local initialModPath, workerGeneration = ...
 local outbound = love.thread.getChannel('bbt_outbound')
 local inbound = love.thread.getChannel('bbt_inbound')
 local control = love.thread.getChannel('bbt_ipc_control')
+local workerControl = workerGeneration
+  and love.thread.getChannel('bbt_ipc_control_' .. tostring(workerGeneration))
+  or nil
+local generationChannel = love.thread.getChannel('bbt_ipc_generation')
 local latestChannels = {
   love.thread.getChannel('bbt_render_latest'),
   love.thread.getChannel('bbt_keyframe_latest'),
@@ -11,13 +16,19 @@ local latestChannels = {
 local PROTOCOL_VERSION = 3
 local MAX_IPC_FRAME = 1024 * 1024
 local MAX_INBOUND_BACKLOG = 512
+local function isSuperseded()
+  if not workerGeneration then return false end
+  local active = generationChannel:peek()
+  return active ~= nil and active ~= workerGeneration
+end
 local function pushLocalEvent(value)
+  if isSuperseded() then return end
   if inbound:getCount()<MAX_INBOUND_BACKLOG then inbound:push(value) end
 end
 pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.launch_status","sequence":0,"runTimeUs":0,"payload":{"phase":"worker source entered"}}')
 require('love.timer')
 local transport, remainder = nil, ''
-local modPath = love.thread.getChannel('bbt_mod_path'):demand()
+local modPath = initialModPath or love.thread.getChannel('bbt_mod_path'):demand()
 local launchAttempts, nextLaunchAt = 0, 0
 local ffiOk, ffi = pcall(require, 'ffi')
 
@@ -27,31 +38,91 @@ local ffiOk, ffi = pcall(require, 'ffi')
 if ffiOk then ffi.cdef[[
   typedef void* HANDLE; typedef uint32_t DWORD; typedef int32_t BOOL;
   typedef struct {
-    DWORD cb; char* lpReserved; char* lpDesktop; char* lpTitle;
+    DWORD cb; wchar_t* lpReserved; wchar_t* lpDesktop; wchar_t* lpTitle;
     DWORD dwX; DWORD dwY; DWORD dwXSize; DWORD dwYSize;
     DWORD dwXCountChars; DWORD dwYCountChars; DWORD dwFillAttribute;
     DWORD dwFlags; uint16_t wShowWindow; uint16_t cbReserved2;
     uint8_t* lpReserved2; HANDLE hStdInput; HANDLE hStdOutput; HANDLE hStdError;
-  } BBT_STARTUPINFOA;
+  } BBT_STARTUPINFOW;
   typedef struct { HANDLE hProcess; HANDLE hThread; DWORD dwProcessId; DWORD dwThreadId; } BBT_PROCESS_INFORMATION;
-  BOOL CreateProcessA(const char*, char*, void*, void*, BOOL, DWORD, void*, const char*, BBT_STARTUPINFOA*, BBT_PROCESS_INFORMATION*);
+  int MultiByteToWideChar(unsigned int, DWORD, const char*, int, wchar_t*, int);
+  BOOL CreateProcessW(const wchar_t*, wchar_t*, void*, void*, BOOL, DWORD, void*, const wchar_t*, BBT_STARTUPINFOW*, BBT_PROCESS_INFORMATION*);
   DWORD GetCurrentProcessId(void); BOOL CloseHandle(HANDLE); DWORD GetLastError(void);
   HANDLE CreateFileA(const char*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
+  HANDLE CreateFileW(const wchar_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
   BOOL WaitNamedPipeA(const char*, DWORD); BOOL PeekNamedPipe(HANDLE, void*, DWORD, DWORD*, DWORD*, DWORD*);
   BOOL ReadFile(HANDLE, void*, DWORD, DWORD*, void*); BOOL WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 ]] end
 
+local JSON_ESCAPES = {
+  ['"'] = '\\"',
+  ['\\'] = '\\\\',
+  ['\b'] = '\\b',
+  ['\f'] = '\\f',
+  ['\n'] = '\\n',
+  ['\r'] = '\\r',
+  ['\t'] = '\\t',
+}
+local function jsonString(value)
+  local escaped = tostring(value or ''):gsub('[%z\1-\31"\\]', function(ch)
+    return JSON_ESCAPES[ch] or string.format('\\u%04x', string.byte(ch))
+  end)
+  return '"' .. escaped .. '"'
+end
+
+local function utf8ToWide(value)
+  if not ffiOk or type(value) ~= 'string' then return nil end
+  if #value == 0 then return ffi.new('wchar_t[1]') end
+  local length = ffi.C.MultiByteToWideChar(65001, 0, value, #value, nil, 0)
+  if length <= 0 then return nil end
+  local result = ffi.new('wchar_t[?]', length + 1)
+  if ffi.C.MultiByteToWideChar(65001, 0, value, #value, result, length) <= 0 then return nil end
+  result[length] = 0
+  return result
+end
+
+local function readFileUtf8(path)
+  if type(path) ~= 'string' or path == '' then return nil end
+  if ffiOk and ffi.os == 'Windows' then
+    local widePath = utf8ToWide(path)
+    if widePath then
+      local handle = ffi.C.CreateFileW(widePath, 0x80000000, 7, nil, 3, 0x80, nil)
+      if tonumber(ffi.cast('intptr_t', handle)) ~= -1 then
+        local chunks = {}
+        local buffer = ffi.new('uint8_t[65536]')
+        local bytesRead = ffi.new('DWORD[1]')
+        local readOk = true
+        while true do
+          if ffi.C.ReadFile(handle, buffer, 65536, bytesRead, nil) == 0 then
+            readOk = false
+            break
+          end
+          local count = tonumber(bytesRead[0])
+          if count == 0 then break end
+          chunks[#chunks + 1] = ffi.string(buffer, count)
+        end
+        ffi.C.CloseHandle(handle)
+        if readOk then return table.concat(chunks) end
+      end
+    end
+  end
+  local file = io.open(path, 'rb')
+  local bytes = file and file:read('*a') or nil
+  if file then file:close() end
+  return bytes
+end
+
 local function runtimeError(message)
-  pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.error","sequence":0,"runTimeUs":0,"payload":{"message":' .. string.format('%q', message) .. '}}')
+  pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.error","sequence":0,"runTimeUs":0,"payload":{"message":' .. jsonString(message) .. '}}')
 end
 
 local function runtimeStatus(phase)
-  pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.launch_status","sequence":0,"runTimeUs":0,"payload":{"phase":' .. string.format('%q', phase) .. '}}')
+  pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.launch_status","sequence":0,"runTimeUs":0,"payload":{"phase":' .. jsonString(phase) .. '}}')
 end
 
 local function runtimeDisconnected(detail)
   local message=detail or 'The runtime disconnected before the Online action completed. Reconnecting; please retry.'
-  pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.disconnected","sequence":0,"runTimeUs":0,"payload":{"phase":"runtime disconnected; reconnecting","message":'..string.format('%q',message)..'}}')
+  pushLocalEvent('{"version":'..PROTOCOL_VERSION..',"type":"runtime.disconnected","sequence":0,"runTimeUs":0,"payload":{"phase":"runtime disconnected; reconnecting","message":'..jsonString(message)..'}}')
 end
 
 local function launchRuntimeHidden()
@@ -63,22 +134,25 @@ local function launchRuntimeHidden()
   -- A successful IPC connection resets the budget for future runtime crashes.
   nextLaunchAt = now + math.min(8, 2 ^ math.min(launchAttempts - 1, 3))
   if not ffiOk or not modPath then runtimeError('Windows runtime launcher is unavailable.'); return end
-  local file = io.open(modPath .. '/runtime-path.txt', 'rb')
-  local runtimePath = file and file:read('*a') or nil
-  if file then file:close() end
+  local runtimePath = readFileUtf8(modPath .. '/runtime-path.txt')
   if not runtimePath or runtimePath == '' then
     runtimeError('Runtime is missing. Open Beatblock Online Installer and choose Repair.')
     return
   end
   runtimePath = runtimePath:gsub('[\r\n]+$', '')
-  -- CreateProcess returns after process creation and never waits for the
-  -- windowless runtime to reach GUI input-idle.
+  -- CreateProcessW returns after process creation and never waits for the
+  -- windowless runtime to reach GUI input-idle. UTF-16 keeps non-ASCII
+  -- Windows user profiles working identically to ASCII installs.
   local command = '"'..runtimePath..'" --parent-pid '..tostring(ffi.C.GetCurrentProcessId())
-  local commandBuffer=ffi.new('char[?]',#command+1)
-  ffi.copy(commandBuffer,command)
-  local startup=ffi.new('BBT_STARTUPINFOA[1]'); startup[0].cb=ffi.sizeof('BBT_STARTUPINFOA')
+  local runtimePathWide = utf8ToWide(runtimePath)
+  local commandWide = utf8ToWide(command)
+  if not runtimePathWide or not commandWide then
+    runtimeError('Windows could not encode the runtime path as UTF-16.')
+    return
+  end
+  local startup=ffi.new('BBT_STARTUPINFOW[1]'); startup[0].cb=ffi.sizeof('BBT_STARTUPINFOW')
   local process=ffi.new('BBT_PROCESS_INFORMATION[1]')
-  local result=ffi.C.CreateProcessA(runtimePath,commandBuffer,nil,nil,0,0x08000000,nil,nil,startup,process)
+  local result=ffi.C.CreateProcessW(runtimePathWide,commandWide,nil,nil,0,0x08000000,nil,nil,startup,process)
   if result~=0 then
     ffi.C.CloseHandle(process[0].hThread); ffi.C.CloseHandle(process[0].hProcess)
     runtimeStatus('runtime process started')
@@ -213,6 +287,7 @@ local function publishReceivedFrames()
   -- applies backpressure to the runtime without discarding ordered control
   -- acknowledgements or room state.
   while inbound:getCount()<MAX_INBOUND_BACKLOG and remainder:find('\n',1,true) do
+    if isSuperseded() then return false end
     local at=remainder:find('\n',1,true)
     local line=remainder:sub(1,at-1)
     remainder=remainder:sub(at+1)
@@ -228,8 +303,10 @@ local function publishReceivedFrames()
 end
 runtimeStatus('ipc worker ready')
 while not stopping do
-  if control:pop() == 'stop' then
-    while transport and outbound:getCount() > 0 do transport.send(outbound:pop()) end
+  if isSuperseded() then
+    stopping = true
+  elseif (workerControl and workerControl:pop() == 'stop') or (not workerControl and control:pop() == 'stop') then
+    while transport and not isSuperseded() and outbound:getCount() > 0 do transport.send(outbound:pop()) end
     stopping = true
   end
   if stopping then break end
@@ -240,6 +317,7 @@ while not stopping do
     if not transport and ffiOk then launchRuntimeHidden()
     elseif not transport then transport = tcp() end
   end
+  if isSuperseded() then break end
   if transport then
     if not connectedReported then
       runtimeStatus('runtime transport connected'); connectedReported=true

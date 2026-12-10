@@ -51,6 +51,7 @@ assert(Dashboard.primary({runtimeReady=true,room=manualOnly,me=waiting}).id=='lo
 local verifyOnly={songName='Signal',variant='Hard',official=false,transferMode='verify_only'}
 assert(Dashboard.primary({runtimeReady=true,room=lobby('chart_locked',verifyOnly,{waiting}),me=waiting}).id=='locate_chart')
 waiting.verified=true
+assert(Dashboard.primary({runtimeReady=true,room=lobby('chart_locked',chart,{waiting}),me=waiting,chartVerified=false}).id=='request_chart')
 assert(Dashboard.primary({runtimeReady=true,room=lobby('chart_locked',chart,{waiting}),me=waiting,chartVerified=true}).id=='ready')
 assert(Dashboard.primary({runtimeReady=true,room=lobby('ready',chart,{host,ready}),me=host,isHost=true}).id=='start_race')
 assert(Dashboard.primary({runtimeReady=true,room=lobby('ready',chart,{host,waiting}),me=host,isHost=true}).id=='wait_players')

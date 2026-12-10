@@ -27,6 +27,7 @@ local BBT = {
   requestSequence = 0,
   hudEnabled = true,
   scoreDirty = false,
+  resultsReportedRunId = nil,
 }
 
 local CLIENT_INSTANCE_ID = tostring(os.time())..'-'..tostring(math.random(100000,999999))
@@ -81,32 +82,73 @@ local function estimatedServerTimeMs()
   return nowMs()
 end
 
+local function sanitizeJsonValue(value, seen)
+  local valueType = type(value)
+  if valueType == 'number' then
+    if value ~= value or value == math.huge or value == -math.huge then return 0 end
+    return value
+  elseif valueType == 'table' then
+    seen = seen or {}
+    if seen[value] then return nil end
+    seen[value] = true
+    local clean = {}
+    for k, v in pairs(value) do
+      if type(k) == 'string' or type(k) == 'number' then
+        local sanitized = sanitizeJsonValue(v, seen)
+        if sanitized ~= nil then clean[k] = sanitized end
+      end
+    end
+    seen[value] = nil
+    return clean
+  elseif valueType == 'string' or valueType == 'boolean' then
+    return value
+  end
+  return nil
+end
+
 local function encode(value)
   -- Beatblock's bundled rxi encoder appends a raw newline after every object,
   -- including nested payloads. Strings are escaped first, so stripping raw
   -- CR/LF here safely restores the protocol's one-envelope-per-line framing.
-  if json and json.encode then return (json.encode(value):gsub('[\r\n]', '')) end
-  if dpf and dpf.json and dpf.json.encode then return (dpf.json.encode(value):gsub('[\r\n]', '')) end
-  error('Beatblock Online could not find the game JSON encoder')
+  local encoder = (json and json.encode) or (dpf and dpf.json and dpf.json.encode)
+  if not encoder then return nil, 'Beatblock Online could not find the game JSON encoder' end
+  local ok, encoded = pcall(encoder, sanitizeJsonValue(value))
+  if not ok or type(encoded) ~= 'string' then
+    return nil, 'Beatblock Online could not encode an IPC message: ' .. tostring(encoded)
+  end
+  return (encoded:gsub('[\r\n]', ''))
 end
 
 local function decode(value)
-  if json and json.decode then return json.decode(value) end
-  if dpf and dpf.json and dpf.json.decode then return dpf.json.decode(value) end
-  return nil
+  if type(value) ~= 'string' or value == '' then return nil end
+  local decoder = (json and json.decode) or (dpf and dpf.json and dpf.json.decode)
+  if not decoder then return nil end
+  local ok, decoded = pcall(decoder, value)
+  if not ok or type(decoded) ~= 'table' then return nil end
+  return decoded
+end
+
+local function accuracyFromCounts(maxHits, misses, barelies)
+  maxHits = tonumber(maxHits) or 0
+  if maxHits <= 0 then return 100 end
+  misses = tonumber(misses) or 0
+  barelies = tonumber(barelies) or 0
+  local numQuarters = math.max(0, 4 * maxHits - 4 * misses - barelies)
+  return math.floor((numQuarters * 10000) / (4 * maxHits)) / 100
 end
 
 local function accuracy(totals)
-  if totals.currentMaxHits <= 0 then return 100 end
-  return math.max(0, math.floor((((totals.currentMaxHits - totals.misses - totals.barelies / 4) / totals.currentMaxHits) * 100) * 100) / 100)
+  return accuracyFromCounts(totals.currentMaxHits, totals.misses, totals.barelies)
 end
 
 local function resultsAccuracy(totals)
-  if totals.maxHits <= 0 then return 100 end
   -- Results uses the chart-wide maximum rather than the live HUD denominator.
   -- Keep the source keyframe identical to the player's native Results screen.
-  return math.floor((((totals.maxHits - totals.misses - totals.barelies / 4) / totals.maxHits) * 100) * 100) / 100
+  return accuracyFromCounts(totals.maxHits, totals.misses, totals.barelies)
 end
+
+BBT.accuracy = accuracy
+BBT.resultsAccuracy = resultsAccuracy
 
 local function roomModifierPolicy(room)
   local raw=room and type(room.modifiers)=='table' and room.modifiers or {}
@@ -213,8 +255,12 @@ function BBT.send(kind, payload, critical)
     requestId = payload and payload.requestId or nil,
     payload = payload,
   }
+  local encoded, encodeErr = encode(message)
+  if not encoded then
+    BBT.lastError = encodeErr or 'Beatblock Online could not encode an IPC message.'
+    return false
+  end
   BBT.sequence = BBT.sequence + 1
-  local encoded=encode(message)
   local latestName=COALESCED_CHANNELS[kind]
   if latestName then
     -- Presentation/liveness telemetry is latest-value state. Replacing it keeps
@@ -268,14 +314,241 @@ local function clearPendingRequest()
   BBT.pendingRequestProgress = nil
 end
 
+local function ensureWin32ReadDecls(ffi)
+  if BBT._win32ReadDecls ~= nil then return BBT._win32ReadDecls == true end
+  if not ffi or ffi.os ~= 'Windows' then BBT._win32ReadDecls = false; return false end
+  pcall(ffi.cdef, 'int MultiByteToWideChar(unsigned int, unsigned long, const char*, int, wchar_t*, int);')
+  pcall(ffi.cdef, 'void* CreateFileW(const wchar_t*, unsigned long, unsigned long, void*, unsigned long, unsigned long, void*);')
+  pcall(ffi.cdef, 'int ReadFile(void*, void*, unsigned long, unsigned long*, void*);')
+  pcall(ffi.cdef, 'int CloseHandle(void*);')
+  BBT._win32ReadDecls = true
+  return true
+end
+
+local function utf8ToWide(ffi, value)
+  if type(value) ~= 'string' then return nil end
+  if #value == 0 then return ffi.new('wchar_t[1]') end
+  local length = ffi.C.MultiByteToWideChar(65001, 0, value, #value, nil, 0)
+  if length <= 0 then return nil end
+  local result = ffi.new('wchar_t[?]', length + 1)
+  if ffi.C.MultiByteToWideChar(65001, 0, value, #value, result, length) <= 0 then return nil end
+  result[length] = 0
+  return result
+end
+
+local function readFileBytes(path)
+  if type(path) ~= 'string' or path == '' then return nil end
+  local ffiOk, ffi = pcall(require, 'ffi')
+  if ffiOk and ensureWin32ReadDecls(ffi) then
+    local ok, bytes = pcall(function()
+      local widePath = utf8ToWide(ffi, path)
+      if not widePath then return nil end
+      local handle = ffi.C.CreateFileW(widePath, 0x80000000, 7, nil, 3, 0x80, nil)
+      if tonumber(ffi.cast('intptr_t', handle)) == -1 then return nil end
+      local chunks = {}
+      local buffer = ffi.new('uint8_t[65536]')
+      local bytesRead = ffi.new('unsigned long[1]')
+      local readOk = true
+      while true do
+        if ffi.C.ReadFile(handle, buffer, 65536, bytesRead, nil) == 0 then
+          readOk = false
+          break
+        end
+        local count = tonumber(bytesRead[0])
+        if count == 0 then break end
+        chunks[#chunks + 1] = ffi.string(buffer, count)
+      end
+      ffi.C.CloseHandle(handle)
+      if not readOk then return nil end
+      return table.concat(chunks)
+    end)
+    if ok and bytes ~= nil then return bytes end
+  end
+  local file = io.open(path, 'rb')
+  local bytes = file and file:read('*a') or nil
+  if file then file:close() end
+  return bytes
+end
+
+local function unmountExternalChart()
+  if not BBT.mountedChartPath then return end
+  if love and love.filesystem then
+    if love.filesystem.unmountFullPath then
+      pcall(love.filesystem.unmountFullPath, BBT.mountedChartPath)
+    elseif love.filesystem.unmount then
+      pcall(love.filesystem.unmount, BBT.mountedChartPath)
+    end
+  end
+  BBT.mountedChartPath = nil
+  BBT.mountedChartPoint = nil
+end
+
+local function mountExternalChart(packagePath, hash)
+  if type(packagePath) ~= 'string' or packagePath == '' then return nil end
+  local safeId = type(hash) == 'string' and hash:gsub('[^%w_-]', '') or ''
+  if safeId == '' then safeId = 'active' end
+  local mountPoint = 'bbt_chart_cache/' .. safeId
+  if BBT.mountedChartPath and BBT.mountedChartPath ~= packagePath then
+    unmountExternalChart()
+  end
+  if BBT.mountedChartPath == packagePath and BBT.mountedChartPoint == mountPoint then
+    return mountPoint .. '/'
+  end
+  if not (love and love.filesystem) then return nil end
+  local mounted = false
+  if love.filesystem.mountFullPath then
+    local ok, result = pcall(love.filesystem.mountFullPath, packagePath, mountPoint, 'read')
+    mounted = ok and result == true
+  end
+  if not mounted and love.filesystem.mount then
+    local ok, result = pcall(love.filesystem.mount, packagePath, mountPoint)
+    mounted = ok and result == true
+  end
+  if not mounted then return nil end
+  BBT.mountedChartPath = packagePath
+  BBT.mountedChartPoint = mountPoint
+  return mountPoint .. '/'
+end
+
+local function ensureTrailingSlash(path)
+  if type(path) ~= 'string' or path == '' then return nil end
+  if not path:match('[/\\]$') then return path .. '/' end
+  return path
+end
+
+local function chartExistsInVfs(levelPath)
+  if type(levelPath) ~= 'string' or levelPath == '' then return false end
+  if not (love and love.filesystem and love.filesystem.getInfo) then return true end
+  return love.filesystem.getInfo(levelPath .. 'manifest.json') ~= nil
+    or love.filesystem.getInfo(levelPath .. 'level.json') ~= nil
+end
+
+local function resolveVariantInfo(levelPath, variant)
+  if type(levelPath) ~= 'string' or levelPath == '' then return nil end
+  if type(variant) ~= 'string' or variant == '' then return nil end
+  if not (dpf and dpf.loadJson) then return nil end
+  local loaded, manifest = pcall(dpf.loadJson, levelPath .. 'manifest.json')
+  if loaded and type(manifest) == 'table' and type(manifest.variants) == 'table' then
+    for _, candidate in ipairs(manifest.variants) do
+      if type(candidate) == 'table'
+        and string.lower(tostring(candidate.name or '')) == string.lower(variant) then
+        return candidate
+      end
+    end
+  end
+  return nil
+end
+
+local function populateLocalChartFromRuntime(payload)
+  if type(payload) ~= 'table' then return false, 'Missing verified chart details' end
+  local locked = BBT.lastLobby and BBT.lastLobby.chart or nil
+  local hash = payload.hash or payload.chartHash or (locked and locked.hash)
+  local variant = payload.variant or (locked and locked.variant) or 'Default'
+  local expectedHits = payload.expectedMaxHits or (locked and locked.expectedMaxHits)
+  local songName = payload.songName or (locked and (locked.songName or locked.packageName)) or 'Unknown chart'
+  local official = payload.official == true or (payload.official == nil and locked and locked.official == true)
+  local diskPath = type(payload.path) == 'string' and payload.path ~= '' and payload.path or nil
+  local virtualPath = type(payload.levelPath) == 'string' and payload.levelPath ~= '' and payload.levelPath or nil
+  local resolvedLevelPath = nil
+  if virtualPath then
+    local candidate = ensureTrailingSlash(virtualPath)
+    if official or chartExistsInVfs(candidate) then
+      resolvedLevelPath = candidate
+    end
+  end
+  if not resolvedLevelPath and diskPath then
+    local mounted = mountExternalChart(diskPath, hash)
+    if mounted and chartExistsInVfs(mounted) then
+      resolvedLevelPath = mounted
+    end
+  end
+  if not resolvedLevelPath then
+    return false, 'Could not mount the verified chart package for Beatblock.'
+  end
+  if BBT.localChart
+    and (BBT.localChart.levelPath == resolvedLevelPath or (diskPath and BBT.localChart.packagePath == diskPath))
+    and BBT.localChart.variantName == variant
+    and (not expectedHits or BBT.localChart.expectedMaxHits == expectedHits) then
+    BBT.localChart.levelPath = resolvedLevelPath
+    if diskPath then BBT.localChart.packagePath = diskPath end
+    BBT.localChart.hash = hash
+    if expectedHits then BBT.localChart.expectedMaxHits = expectedHits end
+    if not BBT.localChart.variantInfo then
+      BBT.localChart.variantInfo = resolveVariantInfo(resolvedLevelPath, variant)
+    end
+    return true
+  end
+  BBT.localChart = {
+    levelPath = resolvedLevelPath,
+    packagePath = diskPath,
+    variantName = variant,
+    variantInfo = resolveVariantInfo(resolvedLevelPath, variant),
+    levelData = nil,
+    soundData = {},
+    songName = songName,
+    expectedMaxHits = expectedHits,
+    official = official == true,
+    hash = hash,
+  }
+  return true
+end
+
+-- Every accepted chart selection owns a fresh launch/run lifecycle. Without
+-- this boundary a completed chart can leave launching/wasRunReady set and
+-- suppress the next hidden-renderer cohort and run.started publication.
+function BBT.resetChartLaunchState()
+  BBT.launching=false
+  BBT.wasRunReady=false
+  BBT.wasInGame=false
+  BBT.context.runId=nil
+  BBT.runSequence=0
+  BBT.resultsReportedRunId=nil
+  BBT.renderAnchorState=nil
+end
+
+local function clearRoomSessionState(keepLobby)
+  if not keepLobby then BBT.lastLobby = nil end
+  BBT.connected = false
+  BBT.connectionStatus = 'offline'
+  BBT.context.sessionId = nil
+  BBT.context.lobbyId = 'offline'
+  BBT.context.lobbyName = 'Offline practice'
+  BBT.scheduledStartTimeMs = nil
+  BBT.chartTransfer = nil
+  BBT.localChart = nil
+  BBT.chartVerified = false
+  BBT.lastRank = nil
+  BBT.resetChartLaunchState()
+  unmountExternalChart()
+end
+
 -- The native engine is deliberately lazy: normal Beatblock menus never start it.
 function BBT.startOnlineRuntime()
-  if BBT.sessionActive or (BBTRenderer and BBTRenderer.active) then return end
+  if BBT.disabled or BBT.sessionActive or (BBTRenderer and BBTRenderer.active) then return end
   BBT.sessionActive = true
   BBT.companionConnected = false
   BBT.runtimeStarting = true
   BBT.scoreDirty = false
+  BBT.chartTransfer = nil
+  BBT.resetChartLaunchState()
   clearPendingRequest()
+  local previousControl = BBT.ipcControlChannelName
+  if previousControl then love.thread.getChannel(previousControl):push('stop') end
+  BBT.ipcGeneration = (BBT.ipcGeneration or 0) + 1
+  local generation = BBT.ipcGeneration
+  local genChannel = love.thread.getChannel('bbt_ipc_generation')
+  genChannel:clear(); genChannel:push(generation)
+  if BBT.ipcThread and BBT.ipcThread.isRunning and BBT.ipcThread:isRunning() then
+    if love and love.timer and love.timer.sleep then
+      local deadline = monotonicMs() + 300
+      while BBT.ipcThread:isRunning() and monotonicMs() < deadline do
+        love.timer.sleep(0.005)
+      end
+    end
+  end
+  local controlName = 'bbt_ipc_control_' .. tostring(generation)
+  BBT.ipcControlChannelName = controlName
+  love.thread.getChannel(controlName):clear()
   love.thread.getChannel('bbt_ipc_control'):clear()
   love.thread.getChannel('bbt_outbound'):clear()
   love.thread.getChannel('bbt_inbound'):clear()
@@ -286,9 +559,7 @@ function BBT.startOnlineRuntime()
   -- Lovely's patch directory lives outside LÖVE's virtual filesystem. Read the
   -- worker once while entering Online, then hand LÖVE a FileData object so the
   -- gameplay loop never performs IPC or filesystem work.
-  local sourceFile = io.open(threadPath, 'rb')
-  local source = sourceFile and sourceFile:read('*a') or nil
-  if sourceFile then sourceFile:close() end
+  local source = readFileBytes(threadPath)
   local ok, thread = pcall(function()
     if not source then error('IPC worker is missing from the installed mod') end
     return love.thread.newThread(source)
@@ -297,7 +568,7 @@ function BBT.startOnlineRuntime()
     BBT.ipcThread = thread
     local pathChannel = love.thread.getChannel('bbt_mod_path')
     pathChannel:clear(); pathChannel:push(BBT.modPath)
-    thread:start()
+    thread:start(BBT.modPath, generation)
     -- The Lua process is not a trust boundary. `version` is Beatblock's own
     -- menu label, including the bracketed upstream build token shown in the
     -- top-right corner. The runtime validates and normalizes that value before
@@ -327,19 +598,18 @@ function BBT.exitOnline()
   BBT.command('runtime.session_end', {})
   clearPendingRequest()
   BBT.sessionActive = false
-  BBT.connected = false
   BBT.companionConnected = false
   BBT.runtimeStarting = false
   BBT.scoreDirty = false
-  BBT.lastLobby = nil
-  BBT.context.lobbyId = 'offline'
+  clearRoomSessionState(false)
+  if BBT.ipcControlChannelName then
+    love.thread.getChannel(BBT.ipcControlChannelName):push('stop')
+  end
   love.thread.getChannel('bbt_ipc_control'):push('stop')
 end
 
 function BBT.openInstaller()
-  local file = io.open(BBT.modPath .. '/installer-path.txt', 'rb')
-  local path = file and file:read('*a') or nil
-  if file then file:close() end
+  local path = readFileBytes(BBT.modPath .. '/installer-path.txt')
   if not path or path == '' then BBT.lastError = 'Installer maintenance copy is missing. Download BeatblockOnlineInstaller.exe again.'; return end
   path = path:gsub('[\r\n]+$', '')
   local ok, ffi = pcall(require, 'ffi')
@@ -349,9 +619,13 @@ function BBT.openInstaller()
   -- explicitly and keep the declaration and dispatch inside one pcall so the
   -- repair screen reports a message instead of throwing out of the callback.
   local launched, result = pcall(function()
-    ffi.cdef[[void* ShellExecuteA(void*, const char*, const char*, const char*, const char*, int);]]
+    ensureWin32ReadDecls(ffi)
+    pcall(ffi.cdef, 'void* ShellExecuteW(void*, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, int);')
+    local openWide = utf8ToWide(ffi, 'open')
+    local pathWide = utf8ToWide(ffi, path)
+    if not openWide or not pathWide then return 0 end
     local shell32 = ffi.load('shell32')
-    return tonumber(ffi.cast('intptr_t', shell32.ShellExecuteA(nil, 'open', path, nil, nil, 1)))
+    return tonumber(ffi.cast('intptr_t', shell32.ShellExecuteW(nil, openWide, pathWide, nil, nil, 1)))
   end)
   if not launched or not result or result <= 32 then BBT.lastError = 'Windows could not open the installer maintenance copy.' end
 end
@@ -364,9 +638,7 @@ function BBT.assetImage(relativePath)
   if BBT.assetImages[relativePath] ~= nil then
     return BBT.assetImages[relativePath] or nil
   end
-  local file = io.open(BBT.modPath .. '/' .. relativePath, 'rb')
-  local bytes = file and file:read('*a') or nil
-  if file then file:close() end
+  local bytes = readFileBytes(BBT.modPath .. '/' .. relativePath)
   if not bytes then
     BBT.assetImages[relativePath] = false
     if log then log('Beatblock Online asset is missing: '..relativePath, 'warning') end
@@ -383,12 +655,101 @@ end
 
 function BBT.currentPlayer()
   if not BBT.lastLobby or not BBT.lastLobby.participants then return nil end
-  for _, player in ipairs(BBT.lastLobby.participants) do
-    if player.sessionId == BBT.context.sessionId or player.displayName == BBT.context.playerName then
-      return player
+  if BBT.context.sessionId ~= nil then
+    for _, player in ipairs(BBT.lastLobby.participants) do
+      if player.sessionId == BBT.context.sessionId then
+        return player
+      end
+    end
+    return nil
+  end
+  if BBT.context.playerName ~= nil then
+    for _, player in ipairs(BBT.lastLobby.participants) do
+      if player.displayName == BBT.context.playerName then
+        return player
+      end
     end
   end
   return nil
+end
+
+-- A runtime reconnect can deliver the authoritative room before the earlier
+-- chart.verification/control ACK reaches Lua. Recover only when the local
+-- participant is already verified for the same chart shape; this keeps a room
+-- snapshot from blessing unrelated local chart bytes.
+function BBT.applyRoomSnapshot(room)
+  if type(room) ~= 'table' then return false end
+  local previousChartHash = BBT.lastLobby and BBT.lastLobby.chart and BBT.lastLobby.chart.hash or nil
+  BBT.lastLobby = room
+  local connected = room.lifecycle ~= 'closed' and room.id ~= 'offline'
+  BBT.connected = connected
+  if not connected then
+    clearRoomSessionState(true)
+    return false
+  end
+  local player = BBT.currentPlayer()
+  BBT.connectionStatus = player and player.sessionId == room.hostSessionId and 'hosting' or 'connected'
+  if player then
+    BBT.context.sessionId = player.sessionId
+    if type(player.displayName) == 'string' and player.displayName ~= '' then
+      BBT.context.playerName = player.displayName
+    end
+  end
+  BBT.context.lobbyId = room.id or BBT.context.lobbyId
+  BBT.context.lobbyName = room.name or BBT.context.lobbyName
+  BBT.scheduledStartTimeMs = room.scheduledStartTimeMs
+  if room.lifecycle ~= 'countdown' and room.lifecycle ~= 'playing' then
+    BBT.launching = false
+  end
+  local chart = room.chart
+  local nextChartHash = chart and chart.hash or nil
+  if nextChartHash == nil
+    or (previousChartHash ~= nil and nextChartHash ~= previousChartHash)
+    or (BBT.chartTransfer and BBT.chartTransfer.chartHash and BBT.chartTransfer.chartHash ~= nextChartHash) then
+    BBT.chartTransfer = nil
+  end
+  local localChart = BBT.localChart
+  if chart then
+    local identityMatches = false
+    if localChart and localChart.levelPath ~= nil then
+      if localChart.hash ~= nil then
+        identityMatches = localChart.hash == chart.hash
+      elseif localChart.official == chart.official then
+        if chart.official then
+          identityMatches = localChart.levelPath == chart.packageName
+        else
+          local packagePath = localChart.packagePath and localChart.packagePath:gsub('[\\/]+$', '')
+          local packageName = packagePath and packagePath:match('([^\\/]+)$')
+          identityMatches = packageName == chart.packageName and localChart.songName == chart.songName
+        end
+      end
+    end
+    local metadataMatches = identityMatches
+      and localChart.variantName == chart.variant
+      and localChart.expectedMaxHits == chart.expectedMaxHits
+      and (localChart.hash == nil or localChart.hash == chart.hash)
+    if metadataMatches and localChart.hash == nil and player and player.verified == true then
+      localChart.hash = chart.hash
+    end
+    BBT.chartVerified = metadataMatches == true
+      and localChart.hash == chart.hash
+      and player ~= nil and player.verified == true
+  else
+    BBT.chartVerified = false
+    if BBT.pendingRequestKind ~= 'room.chart_select_request'
+      and BBT.pendingRequestKind ~= 'room.official_chart_select' then
+      BBT.localChart = nil
+    end
+  end
+  if room.participants and BBT.context.sessionId ~= nil then
+    for _, participant in ipairs(room.participants) do
+      if participant.sessionId == BBT.context.sessionId then
+        BBT.lastRank = participant.rank or BBT.lastRank
+        break
+      end
+    end
+  end
+  return BBT.chartVerified
 end
 
 function BBT.isOrganizer()
@@ -403,7 +764,8 @@ function BBT.openChartSelect(mode)
   end
   BBT.selectingOnlineChart = true
   BBT.chartSelectionMode = mode or 'verify'
-  BBT.chartSelectionPrevious = BBT.chartSelectionMode == 'setlist' and {
+  local hasActiveRoomChart = BBT.lastLobby ~= nil and BBT.lastLobby.chart ~= nil
+  BBT.chartSelectionPrevious = (BBT.chartSelectionMode == 'setlist' and hasActiveRoomChart) and {
     chart = BBT.localChart,
     verified = BBT.chartVerified,
   } or nil
@@ -440,7 +802,8 @@ function BBT.openOfficialSelect(mode)
   BBT.selectingOnlineChart = true
   BBT.selectingOfficialChart = true
   BBT.chartSelectionMode = mode or 'verify'
-  BBT.chartSelectionPrevious = BBT.chartSelectionMode == 'setlist' and {
+  local hasActiveRoomChart = BBT.lastLobby ~= nil and BBT.lastLobby.chart ~= nil
+  BBT.chartSelectionPrevious = (BBT.chartSelectionMode == 'setlist' and hasActiveRoomChart) and {
     chart = BBT.localChart,
     verified = BBT.chartVerified,
   } or nil
@@ -549,6 +912,9 @@ function BBT.onChartSelected(selector, levelPath, variantName)
   BBT.chartVerified = false
   BBT.selectingOnlineChart = false
   BBT.selectingOfficialChart = false
+  if selectionMode ~= 'setlist' or not (previousSelection and previousSelection.chart) then
+    BBT.resetChartLaunchState()
+  end
   local selectionError
   local preloadReady = chartPreloadReady(BBT.localChart.levelData, BBT.localChart.soundData)
   if officialSelection and preloadReady and BBT.localChart.expectedMaxHits and BBT.localChart.expectedMaxHits > 0 then
@@ -575,7 +941,8 @@ function BBT.onChartSelected(selector, levelPath, variantName)
   else
     selectionError = 'Could not resolve the selected level package on disk'
   end
-  if selectionMode == 'setlist' and previousSelection and previousSelection.chart then
+  if selectionMode == 'setlist' and previousSelection and previousSelection.chart
+    and BBT.lastLobby and BBT.lastLobby.chart ~= nil then
     BBT.localChart = previousSelection.chart
     BBT.chartVerified = previousSelection.verified
   end
@@ -587,6 +954,8 @@ end
 
 function BBT.maybeLaunchScheduledChart()
   if BBT.launching or not BBT.lastLobby or BBT.lastLobby.lifecycle ~= 'countdown' then return false end
+  local me = BBT.currentPlayer()
+  if not me or not me.admitted or me.role == 'spectator' then return false end
   if not BBT.localChart or not BBT.chartVerified or not BBT.scheduledStartTimeMs then return false end
   if estimatedServerTimeMs() < BBT.scheduledStartTimeMs - 3500 then return false end
   local modifierPolicy,modifierError=BBT.applyRoomModifiers(BBT.lastLobby)
@@ -627,7 +996,11 @@ function BBT.init(distribution, modPath)
   _G.BBT_ACTIVE_DISTRIBUTION = distribution
   BBT.distribution = distribution
   BBT.modPath = modPath
-  if os.getenv('BBT_RENDERER_FRAME_PATH') then
+  -- Autoplay is intentionally audio-only and has no frame ring. Loading the
+  -- renderer solely from FRAME_PATH silently skipped its entire bootstrap,
+  -- leaving OBS with no stable window or audio-producing child to capture.
+  if os.getenv('BBT_RENDERER_FRAME_PATH')
+    or os.getenv('BBT_RENDERER_AUTOPLAY') == '1' then
     local rendererOk, renderer = pcall(require, 'bbt.renderer')
     if rendererOk then renderer.init() end
   end
@@ -814,6 +1187,7 @@ function BBT.onQuit()
   flushScoreDelta(true)
   BBT.invalidate('Player quit the run', true)
   BBT.send('run.finished', { lobbyId = BBT.context.lobbyId, runId = BBT.context.runId, quit = true })
+  BBT.resetChartLaunchState()
 end
 local function resultsTotals(forceScore, scoreMax)
   local current = totals()
@@ -836,12 +1210,19 @@ local function resultsTotals(forceScore, scoreMax)
   return current
 end
 function BBT.onResults(forceScore, scoreMax)
+  local resultRunId = BBT.context.runId or false
+  if BBT.resultsReportedRunId == resultRunId then return end
   -- Results is a terminal scoring boundary even when the final gameplay frame
   -- made no hooked mutation. Always queue this snapshot before run.finished.
   local final = resultsTotals(forceScore, scoreMax)
   if emitScoreDelta(true, final) then BBT.scoreDirty=false end
   emitRenderKeyframe(final, true, forceScore, scoreMax)
-  BBT.send('run.finished', { lobbyId = BBT.context.lobbyId, runId = BBT.context.runId })
+  if BBT.send('run.finished', { lobbyId = BBT.context.lobbyId, runId = BBT.context.runId }) then
+    -- Lovely enters this hook before Beatblock's native `self.results` guard.
+    -- Remember a successful terminal publication so duplicate Show Results
+    -- events cannot emit another score mutation or completion for this run.
+    BBT.resultsReportedRunId = resultRunId
+  end
 end
 
 function BBT.shouldHoldStart()
@@ -851,7 +1232,7 @@ end
 
 local function handleCommand(raw)
   local message = decode(raw)
-  if not message then return end
+  if type(message) ~= 'table' or type(message.payload) ~= 'table' then return end
   if message.version ~= BBT.protocolVersion then
     BBT.lastError = 'Incompatible runtime protocol. Re-run the Beatblock Online installer.'
     return
@@ -859,6 +1240,7 @@ local function handleCommand(raw)
   BBT.runtimeLastSeenMs = monotonicMs()
   if message.type ~= 'runtime.launch_status' and message.type ~= 'runtime.error' and message.type ~= 'runtime.disconnected' then
     BBT.companionConnected = true
+    BBT.runtimeStarting = false
   end
   if message.type == 'room.context' or message.type == 'lobby.context' then
     BBT.context.lobbyId = message.payload.lobbyId or BBT.context.lobbyId
@@ -874,11 +1256,15 @@ local function handleCommand(raw)
     BBT.connected = BBT.connectionStatus == 'hosting' or BBT.connectionStatus == 'connected'
     BBT.runtimeStarting = false
     BBT.runtimeLaunchStatus = nil
+    if not BBT.connected then
+      clearRoomSessionState(false)
+    end
     if message.payload.runtimeTimeMs then
       BBT.serverMonotonicOffsetMs = message.payload.runtimeTimeMs - monotonicMs()
       BBT.clockSynchronized = true
       BBT.clockRoundTripMs = 0
     end
+    BBT.send('runtime.snapshot_request', {})
   elseif message.type == 'room.start_scheduled' or message.type == 'lobby.start_scheduled' then
     if message.payload.runtimeTimeMs then
       BBT.serverMonotonicOffsetMs = message.payload.runtimeTimeMs - monotonicMs()
@@ -886,38 +1272,53 @@ local function handleCommand(raw)
     end
     BBT.scheduledStartTimeMs = message.payload.serverStartTimeMs
   elseif message.type == 'room.snapshot' or message.type == 'lobby.snapshot' then
-    BBT.lastLobby = message.payload
-    BBT.connected = message.payload.lifecycle ~= 'closed' and message.payload.id ~= 'offline'
-    if BBT.connected then
-      local player=BBT.currentPlayer()
-      BBT.connectionStatus=player and player.sessionId==message.payload.hostSessionId and 'hosting' or 'connected'
-      if player then BBT.context.sessionId=player.sessionId end
+    BBT.applyRoomSnapshot(message.payload)
+  elseif message.type == 'chart.verification' then
+    if message.payload.automatic == true then
+      if message.payload.verified == true then
+        local ok, err = populateLocalChartFromRuntime(message.payload)
+        if ok then
+          BBT.chartVerified = true
+        else
+          BBT.chartVerified = false
+          BBT.lastError = err or 'Could not mount the auto-matched chart package'
+          BBT.send('chart.status', { verified = false, reason = BBT.lastError })
+        end
+      else
+        BBT.chartVerified = false
+        BBT.lastError = message.payload.reason or 'Chart verification failed'
+      end
     else
-      BBT.connectionStatus='offline'
-    end
-    BBT.context.lobbyId = message.payload.id or BBT.context.lobbyId
-    BBT.context.lobbyName = message.payload.name or BBT.context.lobbyName
-    BBT.scheduledStartTimeMs = message.payload.scheduledStartTimeMs
-    if message.payload.chart then
-      BBT.chartVerified = BBT.localChart ~= nil
-        and BBT.localChart.hash == message.payload.chart.hash
-        and BBT.localChart.variantName == message.payload.chart.variant
-        and BBT.localChart.expectedMaxHits == message.payload.chart.expectedMaxHits
-    else
-      BBT.chartVerified = false
-    end
-    if message.payload.participants then
-      for _, player in ipairs(message.payload.participants) do
-        if player.displayName == BBT.context.playerName then BBT.lastRank = player.rank or BBT.lastRank end
+      local verified = message.payload.verified == true
+      local localChart = BBT.localChart
+      local pathMatches = localChart ~= nil
+      if pathMatches then
+        if type(message.payload.chartId) == 'string' and message.payload.chartId ~= '' then
+          pathMatches = localChart.official == true and localChart.levelPath == message.payload.chartId
+        elseif type(message.payload.levelPath) == 'string' and message.payload.levelPath ~= '' then
+          pathMatches = localChart.levelPath == message.payload.levelPath
+        elseif type(message.payload.path) == 'string' and message.payload.path ~= '' then
+          pathMatches = localChart.packagePath == message.payload.path
+        end
+        if pathMatches and type(message.payload.variant) == 'string' and message.payload.variant ~= '' then
+          pathMatches = localChart.variantName == message.payload.variant
+        end
+      end
+      if pathMatches then
+        localChart.hash = message.payload.hash
+        BBT.chartVerified = verified
+      else
+        BBT.chartVerified = false
+      end
+      if not BBT.chartVerified then
+        BBT.lastError = message.payload.reason or 'Chart verification failed'
       end
     end
-  elseif message.type == 'chart.verification' then
-    BBT.chartVerified = message.payload.verified == true
-    if BBT.localChart then BBT.localChart.hash = message.payload.hash end
-    if not BBT.chartVerified then BBT.lastError = message.payload.reason or 'Chart verification failed' end
   elseif message.type == 'runtime.snapshot' then
     BBT.runtimeSnapshot = message.payload
-    BBT.lastLobby = message.payload.room or BBT.lastLobby
+    if message.payload.autoplayAudio ~= nil then
+      BBT.autoplayAudio = message.payload.autoplayAudio
+    end
     BBT.renderers = message.payload.renderers or {}
     BBT.broadcastPlan = message.payload.broadcastPlan or BBT.broadcastPlan
     BBT.commentatorStatuses = message.payload.commentatorStatuses or {}
@@ -925,14 +1326,27 @@ local function handleCommand(raw)
     BBT.history = message.payload.history or {}
     BBT.settings = message.payload.settings or BBT.settings
     BBT.connectionStatus = message.payload.connection or BBT.connectionStatus
-    BBT.connected = BBT.connectionStatus == 'hosting' or BBT.connectionStatus == 'connected'
     BBT.context.sessionId = message.payload.sessionId or BBT.context.sessionId
+    if BBT.settings and type(BBT.settings.displayName) == 'string' and BBT.settings.displayName ~= '' then
+      BBT.context.playerName = BBT.settings.displayName
+    end
+    if message.payload.room then BBT.applyRoomSnapshot(message.payload.room) end
+    BBT.connected = (BBT.connectionStatus == 'hosting' or BBT.connectionStatus == 'connected')
+      and (not BBT.lastLobby or (BBT.lastLobby.lifecycle ~= 'closed' and BBT.lastLobby.id ~= 'offline'))
+    if not BBT.connected then
+      clearRoomSessionState(true)
+    end
     if BBT.settings and BBT.settings.hudEnabled ~= nil then BBT.hudEnabled = BBT.settings.hudEnabled == true end
     BBT.diagnostics = message.payload.diagnostics or BBT.diagnostics
   elseif message.type == 'runtime.heartbeat' then
     BBT.runtimeLastSeenMs = monotonicMs()
   elseif message.type == 'renderer.snapshot' then
     BBT.renderers = message.payload.renderers or BBT.renderers
+    if message.payload.autoplayAudio ~= nil then
+      BBT.autoplayAudio = message.payload.autoplayAudio
+      BBT.runtimeSnapshot = BBT.runtimeSnapshot or {}
+      BBT.runtimeSnapshot.autoplayAudio = message.payload.autoplayAudio
+    end
     BBT.diagnostics = BBT.diagnostics or {}
     BBT.diagnostics.rendererBudgetWarning = message.payload.budgetWarning
   elseif message.type == 'broadcast.plan' then
@@ -945,6 +1359,7 @@ local function handleCommand(raw)
     BBT.chartTransfer = {
       state = message.payload.containsExecutableContent and 'consent' or 'offer',
       requestId = message.payload.requestId,
+      chartHash = message.payload.chartHash,
       name = message.payload.name,
       size = message.payload.size,
       containsExecutableContent = message.payload.containsExecutableContent == true,
@@ -955,16 +1370,32 @@ local function handleCommand(raw)
     BBT.chartTransfer.percent = message.payload.percent or 0
     BBT.chartTransfer.requestId = message.payload.requestId
   elseif message.type == 'chart.transfer_complete' then
-    BBT.chartTransfer = {state='complete',requestId=message.payload.requestId}
+    BBT.chartTransfer = {state='complete',requestId=message.payload.requestId,chartHash=message.payload.chartHash}
+    local ok, err = populateLocalChartFromRuntime({
+      hash = message.payload.chartHash or message.payload.hash,
+      path = message.payload.path,
+      levelPath = message.payload.levelPath,
+      variant = message.payload.variant,
+      expectedMaxHits = message.payload.expectedMaxHits,
+      songName = message.payload.songName,
+      official = false,
+    })
+    if ok then
+      BBT.chartVerified = true
+    else
+      BBT.chartVerified = false
+      BBT.lastError = err or 'Could not mount the transferred chart package'
+      BBT.send('chart.status', { verified = false, reason = BBT.lastError })
+    end
   elseif message.type == 'chart.transfer_failed' then
     BBT.chartTransfer = {state='failed'}
     BBT.lastError = message.payload.message or 'Chart transfer failed'
   elseif message.type == 'control.progress' then
-    if message.payload.requestId == BBT.pendingRequestId then
+    if BBT.pendingRequestId and message.payload.requestId == BBT.pendingRequestId then
       BBT.pendingRequestProgress = message.payload.stage or message.payload.message
     end
   elseif message.type == 'control.ack' then
-    if message.payload.requestId == BBT.pendingRequestId then
+    if BBT.pendingRequestId and message.payload.requestId == BBT.pendingRequestId then
       BBT.lastCompletedRequestId = BBT.pendingRequestId
       clearPendingRequest()
     end
@@ -979,6 +1410,7 @@ local function handleCommand(raw)
     BBT.connected = false
     BBT.runtimeStarting = true
     BBT.connectionStatus = 'reconnecting'
+    BBT.chartTransfer = nil
     BBT.runtimeLaunchStatus = message.payload.phase or 'runtime disconnected; reconnecting'
     if BBT.pendingRequestId then
       BBT.lastError = message.payload.message or 'The runtime disconnected before the Online action completed. Reconnecting; please retry.'
@@ -1023,8 +1455,10 @@ function BBT.drawRaceHud()
   local rank = player and player.rank or BBT.lastRank or 1
   local total = 0
   for _, value in ipairs(BBT.lastLobby.participants or {}) do if value.role ~= 'spectator' then total = total + 1 end end
+  local showIndicator = not (BBT.modConfig and BBT.modConfig.showConnectionIndicator == false)
   local connection = BBT.connected and 'LINK' or 'WARN'
-  love.graphics.printf(connection .. '  #' .. tostring(rank) .. '/' .. tostring(math.max(1, total)), project.res.x - 168, 13, 154, 'left')
+  local rankLabel = '#' .. tostring(rank) .. '/' .. tostring(math.max(1, total))
+  love.graphics.printf(showIndicator and (connection .. '  ' .. rankLabel) or rankLabel, project.res.x - 168, 13, 154, 'left')
   if player then love.graphics.printf(string.format('%.2f%%  %+.2f', player.accuracy or 100, (player.accuracy or 100) - 100), project.res.x - 168, 31, 154, 'left') end
 end
 
@@ -1079,7 +1513,7 @@ function BBT.update(dt)
   BBT.renderTimer = BBT.renderTimer + dt
   BBT.keyframeTimer = BBT.keyframeTimer + dt
   BBT.heartbeatTimer = (BBT.heartbeatTimer or 0) + dt
-  local inGame = cs and cs.level and not cs.results
+  local inGame = cs and cs.name ~= 'Results' and cs.level and not cs.results
   if inGame and (not BBT.renderAnchorState or BBT.renderAnchorState.game ~= cs) then
     BBT.renderAnchorState = {game=cs, firstNoteBeat=nil, sent=false}
   elseif not inGame then
@@ -1169,6 +1603,7 @@ function BBT.update(dt)
   local runReady = inGame and current.maxHits > 0
   if runReady and not BBT.wasRunReady then
     BBT.launching = false
+    BBT.resultsReportedRunId = nil
     BBT.context.runId = 'run_' .. tostring(os.time()) .. '_' .. tostring(math.random(100000, 999999))
     BBT.runSequence = 0
     BBT.send('run.started', {

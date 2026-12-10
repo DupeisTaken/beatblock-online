@@ -202,8 +202,11 @@ GameManager={transferStateData=function(_,nextState)
   nextState.rateMod=4.0
   nextState.restartOn='barely'
 end}
+BBT.context.sessionId='player-1'
 BBT.lastLobby={id='room',lifecycle='countdown',modifiers={
   rate=1.7,vfx='decreased',taps='strict',sides='lenient',barelies='strict',restartOn='miss'
+},participants={
+  {sessionId='player-1',displayName='Player',role='player',admitted=true}
 }}
 BBT.localChart={levelPath='levels/test/',variantInfo={},levelData={},soundData={}}
 BBT.chartVerified=true
@@ -250,6 +253,427 @@ assert(sanitized.rate==1.0 and sanitized.vfx=='full' and sanitized.taps=='defaul
 assert(sanitized.sides=='default' and sanitized.barelies=='default' and sanitized.restartOn=='none')
 "#;
     let scenarios = scenarios.replace("{online}", online);
+    execute(&format!(
+        r#"
+local BBT=(function()
+{core}
+end)()
+{scenarios}
+"#
+    ));
+}
+
+#[test]
+fn reconnect_snapshot_recovers_second_chart_launch_and_lost_advance_ack() {
+    let core = include_str!("../../mod/shared/bbt/core.lua");
+    let online = include_str!("../../mod/shared/bbt/online_state.lua");
+    let scenarios = r#"
+BBT.context.sessionId='host-session'
+BBT.context.playerName='Host'
+BBT.localChart={
+  levelPath='levels/Songwheel/Rhythmic Shield/', variantName='Default',
+  songName='Rhythmic Shield',expectedMaxHits=321,
+  levelData={}, soundData={}, official=true,
+}
+BBT.launching=true
+BBT.wasRunReady=true
+BBT.context.runId='completed-run'
+BBT.resetChartLaunchState()
+assert(BBT.launching==false and BBT.wasRunReady==false)
+assert(BBT.context.runId==nil and BBT.runSequence==0)
+
+local recoveredRoom={
+  id='room',name='QA',hostSessionId='host-session',lifecycle='countdown',
+  scheduledStartTimeMs=0,
+  chart={hash='second-hash',packageName='levels/Songwheel/Rhythmic Shield/',
+    variant='Default',expectedMaxHits=321,official=true},
+  participants={{sessionId='host-session',displayName='Host',role='host',admitted=true,verified=true}},
+}
+local unrelated={
+  id='room',name='QA',hostSessionId='host-session',lifecycle='countdown',
+  scheduledStartTimeMs=0,
+  chart={hash='wrong-hash',packageName='levels/Songwheel/Other/',
+    variant='Default',expectedMaxHits=321,official=true},
+  participants=recoveredRoom.participants,
+}
+assert(not BBT.applyRoomSnapshot(unrelated),'snapshot blessed a different chart identity')
+assert(BBT.localChart.hash==nil and BBT.chartVerified==false)
+assert(BBT.applyRoomSnapshot(recoveredRoom))
+assert(BBT.scheduledStartTimeMs==0 and BBT.chartVerified==true)
+assert(BBT.localChart.hash=='second-hash')
+
+local previous={leave=function() end}
+cs=previous
+local launchedState=nil
+bs={load=function(name)
+  assert(name=='Game')
+  return {init=function(self) self.initialized=true; launchedState=self end}
+end}
+GameManager={transferStateData=function() end}
+savedata={options={accessibility={}}}
+sdfunc={save=function() end}
+assert(BBT.maybeLaunchScheduledChart(),'recovered second chart did not enter Game: '..
+  tostring(BBT.launching)..'/'..tostring(BBT.lastLobby and BBT.lastLobby.lifecycle)..'/'..
+  tostring(BBT.chartVerified)..'/'..tostring(BBT.scheduledStartTimeMs))
+assert(launchedState==cs and cs.initialized==true,'second chart Game:init was not reached')
+
+package.preload['bbt.dashboard_model']=function() return {} end
+package.preload['bbt.dashboard_components']=function()
+  return {new=function() return {} end}
+end
+Gamestate={new=function(_,name)
+  local state={name=name}
+  function state:setInit(callback) self.init=callback end
+  function state:setUpdate(callback) self.updateState=callback end
+  function state:setBgDraw(callback) self.bgDrawState=callback end
+  function state:setFgDraw(callback) self.drawState=callback end
+  return state
+end}
+love={graphics={setFont=function() end},keyboard={setTextInput=function() end}}
+fonts={digitalDisco={}}
+shuv={pal={},resetPal=function() end,showBadColors=true}
+em={clear=function() end}
+mouse={disableGameplay=function() end}
+BBT.startOnlineRuntime=function() end
+BBT.command=function() return 'snapshot-request' end
+BBT.maybeLaunchScheduledChart=function() return false end
+local reopened=nil
+BBT.openOfficialSelect=function(mode) reopened=mode end
+local online=(function()
+{online}
+end)()()
+online:init({workspace='setlist'})
+online.advanceRequestId='advance-request'
+online.advancePreviousHash='first-hash'
+BBT.pendingRequestId=nil
+BBT.lastCompletedRequestId=nil
+BBT.lastLobby={
+  id='room',hostSessionId='host-session',lifecycle='chart_locked',
+  chart={hash='first-hash'},participants=recoveredRoom.participants,
+}
+online:updateState(0)
+assert(reopened==nil,'selector reopened before an ACK or authoritative chart change')
+assert(online.advanceRequestId=='advance-request','lost ACK continuation was discarded early')
+BBT.lastLobby={
+  id='room',hostSessionId='host-session',lifecycle='chart_locked',
+  chart=recoveredRoom.chart,participants=recoveredRoom.participants,
+}
+online:updateState(0)
+assert(reopened=='verify','lost advance ACK did not reopen official verification')
+assert(online.advanceRequestId==nil and online.advancePreviousHash==nil)
+"#;
+    let scenarios = scenarios.replace("{online}", online);
+    execute(&format!(
+        r#"
+local BBT=(function()
+{core}
+end)()
+{scenarios}
+"#
+    ));
+}
+
+#[test]
+fn core_lua_gameplay_and_runtime_bug_regressions() {
+    let core = include_str!("../../mod/shared/bbt/core.lua");
+    let scenarios = r#"
+local channels={}
+local function makeChannel()
+  local queue={}
+  return {
+    push=function(_,v) queue[#queue+1]=v end,
+    pop=function() if #queue==0 then return nil end return table.remove(queue,1) end,
+    peek=function() return queue[1] end,
+    clear=function() queue={} end,
+    getCount=function() return #queue end,
+  }
+end
+local function getChannel(name)
+  channels[name]=channels[name] or makeChannel()
+  return channels[name]
+end
+
+local fakeTime=10.0
+local mounted={}
+local unmounted={}
+local failMounts=false
+local vfsFiles={}
+local drawnText={}
+local startedThreads={}
+
+love={
+  timer={
+    getTime=function() return fakeTime end,
+    getDelta=function() return 0.016 end,
+    sleep=function() end,
+  },
+  thread={
+    getChannel=getChannel,
+    newThread=function(src)
+      local t={
+        source=src,running=false,
+        start=function(self,...) self.running=true; self.args={...}; startedThreads[#startedThreads+1]=self end,
+        isRunning=function(self) return self.running end,
+        getError=function() return nil end,
+      }
+      return t
+    end,
+  },
+  filesystem={
+    mountFullPath=function(path,point,perm)
+      if failMounts then return false end
+      mounted[#mounted+1]={path=path,point=point,perm=perm}
+      vfsFiles[point..'/manifest.json']=true
+      return true
+    end,
+    unmountFullPath=function(path) unmounted[#unmounted+1]=path; return true end,
+    getInfo=function(path) return vfsFiles[path] and {type='file'} or nil end,
+  },
+  graphics={
+    setFont=function() end,
+    rectangle=function() end,
+    printf=function(text) drawnText[#drawnText+1]=text end,
+  },
+}
+fonts={digitalDisco={},main={}}
+project={res={x=600,y=360,cx=300,cy=180}}
+color=function() end
+dpf={
+  loadJson=function(path)
+    if path:find('manifest.json',1,true) then
+      return {variants={{name='Expert',charter='Tester'}}}
+    end
+    return nil
+  end,
+}
+
+-- Minimal deterministic table-passing codec so unit tests can inspect exact envelopes.
+local registry={}
+local nextToken=0
+local encodeShouldFail=false
+json={
+  encode=function(value)
+    if encodeShouldFail then error('simulated encoder failure') end
+    nextToken=nextToken+1
+    local token='TOK:'..tostring(nextToken)
+    registry[token]=value
+    return token
+  end,
+  decode=function(raw)
+    if raw=='MALFORMED_JSON' then error('unexpected character') end
+    if raw=='NON_TABLE' then return 'plain-string' end
+    return registry[raw]
+  end,
+}
+local function pushInbound(msg)
+  local token=json.encode(msg)
+  getChannel('bbt_inbound'):push(token)
+end
+
+BBT.sessionActive=true
+
+-- Bug 1: BBT.currentPlayer() must not hijack Host when guest has stale playerName='Player'.
+BBT.context.sessionId='guest-2'
+BBT.context.playerName='Player'
+pushInbound({
+  version=3,type='room.snapshot',payload={
+    id='room-1',name='Room',hostSessionId='host-1',lifecycle='ready',
+    participants={
+      {sessionId='host-1',displayName='Player',role='host',admitted=true,rank=1},
+      {sessionId='guest-2',displayName='Alice',role='player',admitted=true,rank=2},
+    },
+  },
+})
+BBT.update(0.016)
+assert(BBT.context.sessionId=='guest-2','guest sessionId was hijacked by Host')
+assert(BBT.context.playerName=='Alice','guest displayName was not synced from participant')
+assert(BBT.lastRank==2,'lastRank matched Host by displayName instead of guest by sessionId')
+assert(BBT.currentPlayer().sessionId=='guest-2')
+
+-- Bug 2: Directing Host, Spectators, and unadmitted players must NOT launch into Game.
+savedata={options={accessibility={vfx='full',taps='default',sides='default',barelies='default'}}}
+sdfunc={save=function() end}
+bs={load=function() return {init=function(self,...) self.initArgs={...} end} end}
+BBT.localChart={levelPath='Custom Levels/A/',variantName='Expert',expectedMaxHits=100,hash='h1'}
+BBT.chartVerified=true
+BBT.scheduledStartTimeMs=0
+BBT.launching=false
+BBT.lastLobby={
+  id='room-1',lifecycle='countdown',hostSessionId='host-1',
+  participants={{sessionId='host-1',displayName='Host',role='spectator',admitted=true}},
+}
+BBT.context.sessionId='host-1'
+assert(BBT.maybeLaunchScheduledChart()==false,'Directing host was launched into Game')
+BBT.lastLobby.participants={{sessionId='p-pending',displayName='Pending',role='player',admitted=false}}
+BBT.context.sessionId='p-pending'
+assert(BBT.maybeLaunchScheduledChart()==false,'Unadmitted player was launched into Game')
+
+-- Bug 3: chart.transfer_complete mounts chart-cache, populates BBT.localChart, and survives snapshots.
+local hashA=string.rep('a',64)
+BBT.localChart=nil
+BBT.chartVerified=false
+BBT.lastLobby={
+  id='room-1',lifecycle='chart_locked',hostSessionId='host-1',
+  chart={hash=hashA,variant='Expert',expectedMaxHits=420,songName='Signal',official=false},
+  participants={{sessionId='guest-2',displayName='Alice',role='player',admitted=true}},
+}
+BBT.context.sessionId='guest-2'
+pushInbound({
+  version=3,type='chart.transfer_complete',payload={
+    requestId='req-1',chartHash=hashA,path='C:/cache/a',variant='Expert',expectedMaxHits=420,songName='Signal',
+  },
+})
+BBT.update(0.016)
+assert(BBT.chartVerified==true,'transfer_complete did not mark chartVerified')
+assert(BBT.localChart and BBT.localChart.levelPath=='bbt_chart_cache/'..hashA..'/')
+assert(BBT.localChart.variantInfo and BBT.localChart.variantInfo.name=='Expert')
+assert(BBT.localChart.expectedMaxHits==420 and type(BBT.localChart.soundData)=='table')
+assert(#mounted==1 and mounted[1].path=='C:/cache/a')
+-- Transferred chart in chart-cache/<sha> must remain verified across room.snapshot even when
+-- its cache folder name differs from the host's original chart.packageName.
+assert(BBT.applyRoomSnapshot({
+  id='room-1',name='Room',hostSessionId='host-1',lifecycle='ready',
+  chart={hash=hashA,packageName='HostOriginalFolder',variant='Expert',expectedMaxHits=420,songName='Signal',official=false},
+  participants={{sessionId='guest-2',displayName='Alice',role='player',admitted=true,verified=true}},
+})==true,'transferred chart lost verification across room.snapshot')
+assert(BBT.chartVerified==true)
+
+-- Manual verification for a mismatched path must NOT corrupt BBT.localChart.hash.
+pushInbound({
+  version=3,type='chart.verification',payload={
+    verified=true,hash=string.rep('b',64),levelPath='Custom Levels/Other/',variant='Expert',
+  },
+})
+BBT.update(0.016)
+assert(BBT.localChart.hash==hashA,'unrelated chart.verification overwrote localChart.hash')
+assert(BBT.chartVerified==false)
+
+-- Mount failure on auto-match must keep chartVerified=false and emit chart.status(verified=false).
+failMounts=true
+getChannel('bbt_outbound'):clear()
+pushInbound({
+  version=3,type='chart.verification',payload={
+    verified=true,automatic=true,hash=string.rep('c',64),path='C:/cache/missing',variant='Expert',expectedMaxHits=100,
+  },
+})
+BBT.update(0.016)
+assert(BBT.chartVerified==false,'mount failure must not report chartVerified=true')
+local statusMsg=registry[getChannel('bbt_outbound'):pop()]
+assert(statusMsg and statusMsg.type=='chart.status' and statusMsg.payload.verified==false)
+failMounts=false
+
+-- Bug 4: Live runtime message clears runtimeStarting=false.
+BBT.runtimeStarting=true
+BBT.companionConnected=false
+pushInbound({version=3,type='runtime.heartbeat',payload={runtimeTimeMs=1000}})
+BBT.update(0.016)
+assert(BBT.companionConnected==true and BBT.runtimeStarting==false)
+
+-- Bug 6: Offline runtime.ready clears ghost room and requests runtime.snapshot_request;
+-- closed room resets lobbyId='offline'; renderer.snapshot persists autoplayAudio.
+BBT.lastLobby={id='ghost',lifecycle='ready',participants={}}
+BBT.context.lobbyId='ghost'
+BBT.context.sessionId='old-sess'
+BBT.chartTransfer={state='offer'}
+BBT.launching=true
+getChannel('bbt_outbound'):clear()
+pushInbound({version=3,type='runtime.ready',payload={connection='offline'}})
+BBT.update(0.016)
+assert(BBT.lastLobby==nil and BBT.context.lobbyId=='offline' and BBT.context.sessionId==nil)
+assert(BBT.chartTransfer==nil and BBT.localChart==nil and BBT.launching==false)
+local snapReq=registry[getChannel('bbt_outbound'):pop()]
+assert(snapReq and snapReq.type=='runtime.snapshot_request')
+
+pushInbound({version=3,type='room.snapshot',payload={id='closed-1',lifecycle='closed',participants={}}})
+BBT.update(0.016)
+assert(BBT.context.lobbyId=='offline' and not BBT.shouldBlockPause())
+
+pushInbound({version=3,type='renderer.snapshot',payload={renderers={},autoplayAudio={enabled=true,healthy=true}}})
+BBT.update(0.016)
+assert(BBT.runtimeSnapshot and BBT.runtimeSnapshot.autoplayAudio and BBT.runtimeSnapshot.autoplayAudio.healthy==true)
+
+-- Bug 7: First-chart setlist add must not restore stale localChart; chartTransfer clears on chart change;
+-- onQuit clears launching and wasRunReady.
+BBT.lastLobby={id='room-2',lifecycle='forming',chart=nil,participants={}}
+BBT.localChart={levelPath='Custom Levels/Stale/',hash='stale'}
+BBT.chartVerified=true
+local fakeMusic={clearOnBeatHooks=function() end,forceUnmute=function() end}
+cs={menuMusicManager=fakeMusic,leave=function() end}
+bs={load=function() return {init=function() end} end}
+BBT.openChartSelect('setlist')
+assert(BBT.chartSelectionPrevious==nil,'first-chart setlist add saved stale chartSelectionPrevious')
+BBT.lastLobby={id='room-2',lifecycle='chart_locked',chart={hash=hashA,variant='Expert',expectedMaxHits=100},participants={}}
+BBT.chartTransfer={state='offer',requestId='tr-1',chartHash=hashA}
+pushInbound({
+  version=3,type='room.snapshot',payload={
+    id='room-2',lifecycle='chart_locked',
+    chart={hash=string.rep('d',64),variant='Expert',expectedMaxHits=100},
+    participants={},
+  },
+})
+BBT.update(0.016)
+assert(BBT.chartTransfer==nil,'chartTransfer leaked across locked chart hash change')
+BBT.launching=true; BBT.wasRunReady=true
+BBT.onQuit()
+assert(BBT.launching==false and BBT.wasRunReady==false)
+
+-- Bug 8: Rapid exitOnline -> startOnlineRuntime uses distinct generation stop channels.
+BBT.disabled=false
+BBT.sessionActive=true
+BBT.ipcGeneration=1
+BBT.ipcControlChannelName='bbt_ipc_control_1'
+BBT.exitOnline()
+assert(getChannel('bbt_ipc_control_1'):peek()=='stop')
+BBT.modPath='../mod/shared'
+BBT.startOnlineRuntime()
+assert(getChannel('bbt_ipc_control_1'):peek()=='stop','reopen wiped previous worker stop channel')
+assert(BBT.ipcGeneration==2 and getChannel('bbt_ipc_generation'):peek()==2)
+
+-- Bug 9: Disabled guard, exact quarter-point accuracy, and Beatblock+ showConnectionIndicator.
+BBT.sessionActive=false
+BBT.disabled=true
+BBT.startOnlineRuntime()
+assert(BBT.sessionActive==false,'disabled mod still started Online runtime')
+BBT.disabled=false
+assert(BBT.accuracy({currentMaxHits=50,misses=7,barelies=1})==85.5,'floating-point truncation in accuracy')
+assert(BBT.resultsAccuracy({maxHits=50,misses=7,barelies=1})==85.5,'floating-point truncation in resultsAccuracy')
+BBT.hudEnabled=true
+BBT.connected=true
+BBT.context.lobbyId='room-hud'
+BBT.context.sessionId='p1'
+BBT.lastLobby={id='room-hud',participants={{sessionId='p1',displayName='P1',role='player',rank=1,accuracy=100}}}
+BBT.modConfig={showConnectionIndicator=false}
+drawnText={}
+BBT.drawRaceHud()
+assert(drawnText[1]=='#1/1','showConnectionIndicator=false still drew LINK prefix')
+
+-- Bug 10: Unprotected decode/encode and nil payload do not crash.
+BBT.sessionActive=true
+getChannel('bbt_inbound'):push('MALFORMED_JSON')
+getChannel('bbt_inbound'):push('NON_TABLE')
+pushInbound({version=3,type='room.snapshot'})
+BBT.update(0.016)
+getChannel('bbt_outbound'):clear()
+assert(BBT.send('test.nan',{bad=0/0,inf=math.huge,neg=-math.huge})==true)
+local cleanMsg=registry[getChannel('bbt_outbound'):pop()]
+assert(cleanMsg.payload.bad==0 and cleanMsg.payload.inf==0 and cleanMsg.payload.neg==0)
+encodeShouldFail=true
+assert(BBT.send('test.fail',{})==false and BBT.lastError~=nil)
+encodeShouldFail=false
+
+-- Results deduplication: duplicate onResults calls for the same runId emit only once.
+BBT.resetChartLaunchState()
+BBT.context.runId='run-dedup-1'
+BBT.context.lobbyId='room-1'
+cs={hits=10,misses=0,barelies=0,combo=10,maxCombo=10,currentMaxHits=10,maxHits=10}
+getChannel('bbt_outbound'):clear()
+BBT.onResults()
+local firstCount=getChannel('bbt_outbound'):getCount()
+assert(firstCount==2,'onResults should emit terminal score_delta and run.finished')
+assert(BBT.resultsReportedRunId=='run-dedup-1')
+BBT.onResults()
+assert(getChannel('bbt_outbound'):getCount()==firstCount,'duplicate onResults emitted extra run events')
+"#;
     execute(&format!(
         r#"
 local BBT=(function()
