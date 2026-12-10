@@ -20,6 +20,28 @@ const MAX_OBS_MARKER_BYTES: u64 = 64 * 1024;
 // Keep upgrade cleanup compatible without presenting the retired product name
 // as a current executable anywhere in the installer UI or documentation.
 const LEGACY_RUNTIME_FILE_NAME: &str = concat!("Beatblock", "TogetherRuntime.exe");
+const STANDALONE_ADAPTER_PAYLOAD: &[(&str, &[u8])] = &[(
+    "lovely/bootstrap.toml",
+    include_bytes!("../../mod/standalone/lovely/bootstrap.toml"),
+)];
+const BEATBLOCK_PLUS_ADAPTER_PAYLOAD: &[(&str, &[u8])] = &[
+    (
+        "mod.json",
+        include_bytes!("../../mod/beatblock-plus/mod.json"),
+    ),
+    (
+        "main.lua",
+        include_bytes!("../../mod/beatblock-plus/main.lua"),
+    ),
+    (
+        "config.lua",
+        include_bytes!("../../mod/beatblock-plus/config.lua"),
+    ),
+    (
+        "states/Online.lua",
+        include_bytes!("../../mod/beatblock-plus/states/Online.lua"),
+    ),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +241,11 @@ pub struct Installer {
     // candidate so an invalid manual choice cannot silently fall back to a
     // different installation while the user believes the chosen one is used.
     obs_directory_override: RwLock<Option<PathBuf>>,
+    // Fixture-backed installer tests must never depend on an unrelated OBS
+    // process running on the developer's workstation. Production builds do
+    // not contain this override, so the real process lock remains mandatory.
+    #[cfg(test)]
+    obs_running_override: Option<bool>,
 }
 
 impl Installer {
@@ -227,6 +254,8 @@ impl Installer {
             data_dir,
             mods_directory_override: None,
             obs_directory_override: RwLock::new(None),
+            #[cfg(test)]
+            obs_running_override: None,
         }
     }
 
@@ -236,7 +265,16 @@ impl Installer {
             data_dir,
             mods_directory_override: Some(mods_directory),
             obs_directory_override: RwLock::new(None),
+            obs_running_override: Some(false),
         }
+    }
+
+    fn detected_obs_running(&self) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(running) = self.obs_running_override {
+            return Ok(running);
+        }
+        obs_is_running()
     }
 
     /// Selects an OBS root (or a folder/executable beneath that root). The
@@ -309,7 +347,7 @@ impl Installer {
         let plus = find_beatblock_plus(&mods_directory);
         let distribution = manifest
             .as_ref()
-            .filter(|m| m.game_directory == selected)
+            .filter(|m| paths_equal(&m.game_directory, selected))
             .map(|m| m.distribution)
             .unwrap_or(if plus {
                 Distribution::BeatblockPlus
@@ -318,25 +356,22 @@ impl Installer {
             });
         let managed_here = manifest
             .as_ref()
-            .is_some_and(|m| m.game_directory == selected);
+            .is_some_and(|m| paths_equal(&m.game_directory, selected));
         let managed_elsewhere = manifest
             .as_ref()
-            .filter(|m| m.game_directory != selected)
+            .filter(|m| !paths_equal(&m.game_directory, selected))
             .map(|m| m.game_directory.clone());
         let mod_dir = mods_directory.join("BeatblockOnline");
         let shared_ok = SHARED_MOD_PAYLOAD
             .iter()
             .all(|(relative, bytes)| file_matches(&mod_dir.join(relative), bytes));
         let adapter_ok = match distribution {
-            Distribution::Standalone => file_matches(
-                &mod_dir.join("lovely/bootstrap.toml"),
-                include_bytes!("../../mod/standalone/lovely/bootstrap.toml"),
-            ),
-            Distribution::BeatblockPlus => {
-                ["mod.json", "main.lua", "config.lua", "states/Online.lua"]
-                    .iter()
-                    .all(|p| mod_dir.join(p).is_file())
-            }
+            Distribution::Standalone => STANDALONE_ADAPTER_PAYLOAD
+                .iter()
+                .all(|(relative, bytes)| file_matches(&mod_dir.join(relative), bytes)),
+            Distribution::BeatblockPlus => BEATBLOCK_PLUS_ADAPTER_PAYLOAD
+                .iter()
+                .all(|(relative, bytes)| file_matches(&mod_dir.join(relative), bytes)),
         };
         let lovely_path = selected.join("version.dll");
         let lovely_present = lovely_path.is_file();
@@ -354,21 +389,32 @@ impl Installer {
             .data_dir
             .join("renderer-profile/Beatblock/Mods/BeatblockOnlineRenderer/bbt/dashboard_model.lua")
             .is_file();
-        let backup_warning = manifest
+        let preserved_third_party_lovely = manifest
             .as_ref()
-            .and_then(|m| m.lovely_backup.as_ref())
-            .is_some_and(|p| {
-                p.is_file()
-                    && lovely_path.is_file()
-                    && sha256_file(p).ok() == sha256_file(&lovely_path).ok()
-            });
+            .is_some_and(|m| paths_equal(&m.game_directory, selected) && !m.lovely_owned)
+            && lovely_compatible
+            && !lovely_matches;
+        let backup_warning = !preserved_third_party_lovely
+            && manifest
+                .as_ref()
+                .filter(|m| paths_equal(&m.game_directory, selected))
+                .and_then(|m| m.lovely_backup.as_ref())
+                .is_some_and(|p| {
+                    p.is_file()
+                        && lovely_path.is_file()
+                        && sha256_file(p).ok() == sha256_file(&lovely_path).ok()
+                });
+        let obs_ready = self.obs_plugin_ready();
+        let obs_recorded = self.obs_plugin_managed();
+        let obs_broken = obs_recorded && !obs_ready;
         let required_ready = valid
             && managed_here
             && adapter_ok
             && shared_ok
             && lovely_compatible
             && runtime_present
-            && direct_launch_ready;
+            && direct_launch_ready
+            && !obs_broken;
         let repair_required = managed_here && !required_ready;
         let state = if !valid {
             "INVALID TARGET"
@@ -520,18 +566,16 @@ impl Installer {
                 "Created when repaired or first used"
             },
         ));
-        let obs = self.obs_plugin_ready();
-        let obs_recorded = self.data_dir.join("obs-install.json").is_file();
         components.push(component(
             "OBS video/audio plugin",
-            if obs {
+            if obs_ready {
                 ComponentState::Ready
             } else if obs_recorded {
                 ComponentState::Broken
             } else {
                 ComponentState::Optional
             },
-            if obs {
+            if obs_ready {
                 "Installed"
             } else if obs_recorded {
                 "Broken"
@@ -539,7 +583,7 @@ impl Installer {
                 "Optional"
             },
             "Conditional",
-            if obs {
+            if obs_ready {
                 "Installed and hash verified"
             } else if OBS_PLUGIN_PAYLOAD.is_empty() {
                 "Not included in this build"
@@ -837,9 +881,12 @@ impl Installer {
         if let Some(previous_runtime) = managed_manifest
             .as_ref()
             .and_then(|manifest| manifest.runtime_path.as_ref())
-            .filter(|path| *path != &runtime_path)
+            .filter(|path| !paths_equal(path, &runtime_path))
         {
-            if !previous_runtime_paths.contains(previous_runtime) {
+            if !previous_runtime_paths
+                .iter()
+                .any(|existing| paths_equal(existing, previous_runtime))
+            {
                 previous_runtime_paths.push(previous_runtime.clone());
             }
         }
@@ -873,11 +920,9 @@ impl Installer {
         }
         match distribution {
             Distribution::Standalone => {
-                write(
-                    &stage_directory.join("lovely/bootstrap.toml"),
-                    include_bytes!("../../mod/standalone/lovely/bootstrap.toml"),
-                    &mut installed_files,
-                )?;
+                for (relative, bytes) in STANDALONE_ADAPTER_PAYLOAD {
+                    write(&stage_directory.join(relative), bytes, &mut installed_files)?;
+                }
                 write(
                     &stage_directory.join("README.txt"),
                     b"Beatblock Online standalone Lovely package. Installed by BeatblockOnlineInstaller.exe.\n",
@@ -885,27 +930,9 @@ impl Installer {
                 )?;
             }
             Distribution::BeatblockPlus => {
-                write(
-                    &stage_directory.join("mod.json"),
-                    include_bytes!("../../mod/beatblock-plus/mod.json"),
-                    &mut installed_files,
-                )?;
-                write(
-                    &stage_directory.join("main.lua"),
-                    include_bytes!("../../mod/beatblock-plus/main.lua"),
-                    &mut installed_files,
-                )?;
-                write(
-                    &stage_directory.join("config.lua"),
-                    include_bytes!("../../mod/beatblock-plus/config.lua"),
-                    &mut installed_files,
-                )?;
-                std::fs::create_dir_all(stage_directory.join("states"))?;
-                write(
-                    &stage_directory.join("states/Online.lua"),
-                    include_bytes!("../../mod/beatblock-plus/states/Online.lua"),
-                    &mut installed_files,
-                )?;
+                for (relative, bytes) in BEATBLOCK_PLUS_ADAPTER_PAYLOAD {
+                    write(&stage_directory.join(relative), bytes, &mut installed_files)?;
+                }
             }
         }
 
@@ -945,12 +972,30 @@ impl Installer {
         ));
         let previous = managed_manifest
             .clone()
-            .filter(|m| m.game_directory == game_directory);
+            .filter(|m| paths_equal(&m.game_directory, &game_directory));
         let mut lovely_owned = previous.as_ref().is_some_and(|m| m.lovely_owned);
         let mut lovely_backup = previous.as_ref().and_then(|m| m.lovely_backup.clone());
         let mut lovely_original_sha256 = previous
             .as_ref()
             .and_then(|m| m.lovely_original_sha256.clone());
+        // If an earlier manifest recorded a backup hashed from an unnormalized
+        // path spelling, migrate it to the normalized backup name so saving a
+        // differently cased spelling of the same game folder stays valid.
+        if let Some(existing_backup) = lovely_backup.as_ref().filter(|path| path.is_file()) {
+            let normalized_backup = self
+                .data_dir
+                .join("backups")
+                .join(backup_name_for(&game_directory));
+            if !paths_equal(existing_backup, &normalized_backup) {
+                if let Some(parent) = normalized_backup.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if !normalized_backup.is_file() {
+                    std::fs::copy(existing_backup, &normalized_backup)?;
+                }
+                lovely_backup = Some(normalized_backup);
+            }
+        }
         let mut lovely_rollback = None;
         let bundled_matches =
             !LOVELY_PAYLOAD.is_empty() && file_matches(&lovely_target, LOVELY_PAYLOAD);
@@ -991,6 +1036,7 @@ impl Installer {
                 ));
             } else {
                 lovely_rollback = Some(FileRollback::replace(&lovely_target, LOVELY_PAYLOAD)?);
+                lovely_owned = true;
                 installed_files.push(lovely_target.clone());
             }
         } else if !lovely_target.is_file() {
@@ -1003,6 +1049,21 @@ impl Installer {
         let mut steam_app_id_backup = previous
             .as_ref()
             .and_then(|m| m.steam_app_id_backup.clone());
+        if let Some(existing_backup) = steam_app_id_backup.as_ref().filter(|path| path.is_file()) {
+            let normalized_backup = self
+                .data_dir
+                .join("backups")
+                .join(app_id_backup_name_for(&game_directory));
+            if !paths_equal(existing_backup, &normalized_backup) {
+                if let Some(parent) = normalized_backup.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if !normalized_backup.is_file() {
+                    std::fs::copy(existing_backup, &normalized_backup)?;
+                }
+                steam_app_id_backup = Some(normalized_backup);
+            }
+        }
         let mut app_id_rollback = None;
         if steam_managed {
             // Never introduce a local app-id override into a Steam library.
@@ -1045,7 +1106,7 @@ impl Installer {
             std::fs::create_dir_all(parent)?;
         }
         let current_exe = std::env::current_exe()?;
-        let mut maintenance_rollback = if current_exe != maintenance_installer {
+        let mut maintenance_rollback = if !paths_equal(&current_exe, &maintenance_installer) {
             Some(FileRollback::replace(
                 &maintenance_installer,
                 &std::fs::read(&current_exe)?,
@@ -1061,7 +1122,10 @@ impl Installer {
         let firewall_rule_current = managed_manifest.as_ref().is_some_and(|manifest| {
             manifest.firewall_installed
                 && manifest.firewall_public == firewall_public
-                && manifest.runtime_path.as_ref() == Some(&runtime_path)
+                && manifest
+                    .runtime_path
+                    .as_ref()
+                    .is_some_and(|path| paths_equal(path, &runtime_path))
         });
         progress(OperationProgress::step(
             OperationKind::Install,
@@ -1119,7 +1183,7 @@ impl Installer {
         let mut previous_target_rollbacks = Vec::new();
         if let Some(old) = managed_manifest
             .as_ref()
-            .filter(|old| old.game_directory != game_directory)
+            .filter(|old| !paths_equal(&old.game_directory, &game_directory))
             .filter(|old| validate_game_directory(&old.game_directory).is_ok())
         {
             let old_lovely = old.game_directory.join("version.dll");
@@ -1188,11 +1252,36 @@ impl Installer {
     fn repair_with_progress_platform<F>(
         &self,
         apply_platform_changes: bool,
+        progress: F,
+    ) -> Result<InstallManifest>
+    where
+        F: FnMut(OperationProgress),
+    {
+        self.repair_with_progress_in(
+            apply_platform_changes,
+            &configured_program_data(),
+            OBS_PLUGIN_PAYLOAD,
+            progress,
+        )
+    }
+
+    fn repair_with_progress_in<F>(
+        &self,
+        apply_platform_changes: bool,
+        program_data: &Path,
+        obs_payload: &[u8],
         mut progress: F,
     ) -> Result<InstallManifest>
     where
         F: FnMut(OperationProgress),
     {
+        if beatblock_is_running()
+            .context("could not inspect running Beatblock processes before repairing")?
+        {
+            bail!(
+                "Beatblock is running. Close Beatblock and refresh the installer before changing game files"
+            );
+        }
         let manifest = self
             .load_manifest()?
             .context("Beatblock Online is not installed")?;
@@ -1202,6 +1291,18 @@ impl Installer {
             2,
             "Inspecting managed components",
         ));
+        let obs_transaction =
+            if self.obs_plugin_managed() && !self.obs_plugin_ready_for(obs_payload) {
+                progress(OperationProgress::step(
+                    OperationKind::Repair,
+                    "optional_components",
+                    4,
+                    "Repairing and verifying the OBS 32 video/audio sources",
+                ));
+                Some(self.stage_obs_plugin_with_payload(program_data, obs_payload)?)
+            } else {
+                None
+            };
         let result = self.install_with_progress_platform(
             Some(manifest.game_directory),
             false,
@@ -1218,6 +1319,9 @@ impl Installer {
                 }
             },
         )?;
+        if let Some(transaction) = obs_transaction {
+            transaction.commit();
+        }
         progress(OperationProgress::complete(
             OperationKind::Repair,
             "Required components were repaired",
@@ -1272,7 +1376,10 @@ impl Installer {
             if backup.is_file() {
                 std::fs::copy(backup, lovely)?;
             }
-        } else if manifest.lovely_owned && lovely.is_file() {
+        } else if manifest.lovely_owned
+            && lovely.is_file()
+            && !other_lovely_mods(&manifest.mods_directory)
+        {
             std::fs::remove_file(lovely)?;
         }
         let app_id = manifest.game_directory.join("steam_appid.txt");
@@ -1328,11 +1435,20 @@ impl Installer {
     }
 
     fn stage_obs_plugin(&self) -> Result<ObsInstallTransaction> {
-        if OBS_PLUGIN_PAYLOAD.is_empty() {
+        let program_data = configured_program_data();
+        self.stage_obs_plugin_with_payload(&program_data, OBS_PLUGIN_PAYLOAD)
+    }
+
+    fn stage_obs_plugin_with_payload(
+        &self,
+        program_data: &Path,
+        payload: &[u8],
+    ) -> Result<ObsInstallTransaction> {
+        if payload.is_empty() {
             bail!("this installer build does not contain the OBS plugin payload");
         }
-        validate_obs_payload(OBS_PLUGIN_PAYLOAD)?;
-        if obs_is_running().context(
+        validate_obs_payload(payload)?;
+        if self.detected_obs_running().context(
             "could not inspect running OBS Studio processes before installing its source",
         )? {
             bail!("OBS Studio is running. Close OBS before installing or updating the optional OBS source, then retry; administrator access cannot replace a loaded plugin DLL");
@@ -1340,26 +1456,36 @@ impl Installer {
         let obs = self
             .obs_directory()
             .context("OBS Studio 32 x64 was not detected; choose its folder in the installer")?;
-        let program_data = configured_program_data();
-        self.stage_obs_plugin_into(obs, &program_data)
+        self.stage_obs_plugin_into_with_payload(obs, program_data, payload)
     }
 
-    /// Installs OBS files transactionally into a supplied ProgramData root.
-    /// The public path supplies the real Windows directory; tests use a
-    /// disposable root while exercising the identical payload and marker code.
+    /// Installs OBS files transactionally into either the selected portable
+    /// tree or a supplied ProgramData root. Tests use disposable roots while
+    /// exercising the identical layout selection, payload, and marker code.
     #[cfg(test)]
     fn install_obs_plugin_into(&self, obs: PathBuf, program_data: &Path) -> Result<PathBuf> {
         Ok(self.stage_obs_plugin_into(obs, program_data)?.commit())
     }
 
+    #[cfg(test)]
     fn stage_obs_plugin_into(
         &self,
         obs: PathBuf,
         program_data: &Path,
     ) -> Result<ObsInstallTransaction> {
-        // ProgramData is OBS' recommended Windows plugin layout. It avoids the
-        // legacy Program Files path that OBS has announced it will retire.
-        let (plugin, locale) = obs_program_data_paths(program_data);
+        self.stage_obs_plugin_into_with_payload(obs, program_data, OBS_PLUGIN_PAYLOAD)
+    }
+
+    fn stage_obs_plugin_into_with_payload(
+        &self,
+        obs: PathBuf,
+        program_data: &Path,
+        payload: &[u8],
+    ) -> Result<ObsInstallTransaction> {
+        // Installed OBS copies use the recommended ProgramData plugin layout.
+        // Portable mode deliberately isolates itself from ProgramData, so its
+        // marker must route both payloads into OBS' local plugin directories.
+        let (plugin, locale) = obs_install_paths(&obs, program_data);
         let locale_payload = include_bytes!("../../obs-plugin/data/locale/en-US.ini");
         let marker = self.data_dir.join("obs-install.json");
         let record = ObsInstallManifest {
@@ -1367,16 +1493,16 @@ impl Installer {
             obs_directory: obs,
             plugin: plugin.clone(),
             locale: locale.clone(),
-            plugin_sha256: hex::encode(Sha256::digest(OBS_PLUGIN_PAYLOAD)),
+            plugin_sha256: hex::encode(Sha256::digest(payload)),
         };
         let marker_payload = serde_json::to_vec_pretty(&record)?;
         let plugin_rollback =
-            FileRollback::replace(&plugin, OBS_PLUGIN_PAYLOAD).context("install OBS source DLL")?;
+            FileRollback::replace(&plugin, payload).context("install OBS source DLL")?;
         let locale_rollback =
             FileRollback::replace(&locale, locale_payload).context("install OBS source locale")?;
         let marker_rollback = FileRollback::replace(&marker, &marker_payload)
             .context("record OBS source installation")?;
-        if !file_matches(&plugin, OBS_PLUGIN_PAYLOAD) || !file_matches(&locale, locale_payload) {
+        if !file_matches(&plugin, payload) || !file_matches(&locale, locale_payload) {
             bail!("OBS source post-install hash verification failed");
         }
         // Alpha releases used the former product name as a separate OBS
@@ -1412,7 +1538,7 @@ impl Installer {
     /// Reports whether OBS currently owns its plugin DLLs so the installer UI
     /// can defer only that optional component instead of blocking core setup.
     pub fn obs_running(&self) -> Result<bool> {
-        obs_is_running()
+        self.detected_obs_running()
     }
 
     /// Reports whether any Beatblock process can still own the managed game
@@ -1428,6 +1554,10 @@ impl Installer {
     }
 
     fn obs_plugin_ready(&self) -> bool {
+        self.obs_plugin_ready_for(OBS_PLUGIN_PAYLOAD)
+    }
+
+    fn obs_plugin_ready_for(&self, payload: &[u8]) -> bool {
         let marker = self.data_dir.join("obs-install.json");
         let Ok(bytes) = read_bounded_file(&marker, MAX_OBS_MARKER_BYTES) else {
             return false;
@@ -1435,9 +1565,9 @@ impl Installer {
         let Ok(record) = serde_json::from_slice::<ObsInstallManifest>(&bytes) else {
             return false;
         };
-        !OBS_PLUGIN_PAYLOAD.is_empty()
-            && record.plugin_sha256 == hex::encode(Sha256::digest(OBS_PLUGIN_PAYLOAD))
-            && file_matches(&record.plugin, OBS_PLUGIN_PAYLOAD)
+        !payload.is_empty()
+            && record.plugin_sha256 == hex::encode(Sha256::digest(payload))
+            && file_matches(&record.plugin, payload)
             && file_matches(
                 &record.locale,
                 include_bytes!("../../obs-plugin/data/locale/en-US.ini"),
@@ -1462,10 +1592,12 @@ impl Installer {
             .mods_directory()
             .context("Windows APPDATA is unavailable")?
             .join("lovely/log");
+        let steam_managed = self.is_steam_managed_game_directory(selected);
         let app_id_path = selected.join("steam_appid.txt");
-        // A test copy may need the Steam application id to start, but an early
-        // spawn/log error must not strand this temporary file in the game.
-        let _app_id_override = if app_id_path.is_file() {
+        // A non-Steam copy may need the Steam application id to start, but an
+        // early spawn/log error must not strand this temporary file in the game.
+        // Never write this override into a Steam-managed library.
+        let _app_id_override = if !should_write_temp_launch_app_id(steam_managed, &app_id_path) {
             None
         } else {
             Some(FileRollback::replace(&app_id_path, b"3045200\n")?)
@@ -1498,14 +1630,15 @@ impl Installer {
             if let Some(path) = newest_file_since(&log_directory, started) {
                 last_text = std::fs::read_to_string(&path).unwrap_or_default();
                 latest_log = Some(path.clone());
-                let expected = format!("Game directory is at {:?}", selected);
                 if last_text.contains("panicked at") || last_text.contains("ERROR") {
                     break Err(anyhow::anyhow!(
                         "Lovely reported a startup error: {}",
                         lovely_error_excerpt(&last_text)
                     ));
                 }
-                if last_text.contains("Initialization complete") && last_text.contains(&expected) {
+                if last_text.contains("Initialization complete")
+                    && lovely_log_matches_game_directory(&last_text, selected)
+                {
                     progress(OperationProgress::complete(
                         OperationKind::Launch,
                         "Lovely initialized and loaded the selected Beatblock folder",
@@ -1552,6 +1685,24 @@ impl Installer {
         &self,
         remove_user_data: bool,
         apply_platform_changes: bool,
+        progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(OperationProgress),
+    {
+        self.uninstall_with_progress_in(
+            remove_user_data,
+            apply_platform_changes,
+            &configured_program_data(),
+            progress,
+        )
+    }
+
+    fn uninstall_with_progress_in<F>(
+        &self,
+        remove_user_data: bool,
+        apply_platform_changes: bool,
+        program_data: &Path,
         mut progress: F,
     ) -> Result<()>
     where
@@ -1565,7 +1716,8 @@ impl Installer {
             );
         }
         if self.obs_plugin_managed()
-            && obs_is_running()
+            && self
+                .detected_obs_running()
                 .context("could not inspect running OBS Studio processes before uninstalling")?
         {
             bail!(
@@ -1585,16 +1737,25 @@ impl Installer {
             ));
             return Ok(());
         };
-        let mod_directory = manifest.mods_directory.join("BeatblockOnline");
-        if mod_directory.exists() {
+        // Perform privileged removals (firewall rule, ProgramData OBS plugin,
+        // and game-folder files) BEFORE removing install-manifest.json or
+        // obs-install.json so any PermissionDenied / elevation-required error
+        // propagates to the GUI, triggers UAC, and retries cleanly with intact
+        // manifests.
+        if apply_platform_changes && manifest.firewall_installed {
             progress(OperationProgress::step(
                 OperationKind::Uninstall,
-                "mod_payload",
-                25,
-                "Removing the in-game adapter and shared payload",
+                "system_changes",
+                15,
+                "Removing the Windows Firewall rule",
             ));
-            std::fs::remove_dir_all(mod_directory)?;
+            let runtime_ref = manifest
+                .runtime_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new(""));
+            Self::remove_firewall_rule(runtime_ref)?;
         }
+        let obs_marker_present = self.remove_managed_obs_files_in(program_data)?;
         // A stale game directory must not turn an elevated uninstall into a
         // general-purpose file deletion primitive. Other product-owned state
         // can still be removed when the game itself has already disappeared.
@@ -1604,7 +1765,7 @@ impl Installer {
                 progress(OperationProgress::step(
                     OperationKind::Uninstall,
                     "lovely",
-                    45,
+                    35,
                     "Restoring the preserved injector",
                 ));
                 if backup.is_file() {
@@ -1625,6 +1786,19 @@ impl Installer {
                 std::fs::remove_file(app_id)?;
             }
         }
+        let mod_directory = manifest.mods_directory.join("BeatblockOnline");
+        if mod_directory.exists() {
+            progress(OperationProgress::step(
+                OperationKind::Uninstall,
+                "mod_payload",
+                55,
+                "Removing the in-game adapter and shared payload",
+            ));
+            std::fs::remove_dir_all(mod_directory)?;
+        }
+        if obs_marker_present {
+            let _ = std::fs::remove_file(self.data_dir.join("obs-install.json"));
+        }
         let manifest_path = self.manifest_path();
         if manifest_path.is_file() {
             std::fs::remove_file(manifest_path)?;
@@ -1633,12 +1807,9 @@ impl Installer {
             progress(OperationProgress::step(
                 OperationKind::Uninstall,
                 "system_changes",
-                65,
-                "Removing runtime and firewall registration",
+                70,
+                "Removing runtime and uninstall registration",
             ));
-            if apply_platform_changes {
-                let _ = Self::configure_firewall(runtime, false, false);
-            }
             let _ = std::fs::remove_file(runtime);
         }
         // Also clean a stale alpha runtime if a hand-edited or partial manifest
@@ -1648,30 +1819,8 @@ impl Installer {
         if apply_platform_changes {
             let _ = self.unregister_uninstall();
         }
-        if let Ok(bytes) = read_bounded_file(
-            &self.data_dir.join("obs-install.json"),
-            MAX_OBS_MARKER_BYTES,
-        ) {
-            if let Ok(record) = serde_json::from_slice::<ObsInstallManifest>(&bytes) {
-                if obs_record_paths_are_managed(&record) {
-                    let _ = std::fs::remove_file(record.plugin);
-                    let _ = std::fs::remove_file(record.locale);
-                }
-            } else if let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) {
-                // Alpha manifests used a two-path array in the legacy OBS
-                // layout. Only retain cleanup for the two known filenames
-                // beneath an OBS plugin directory.
-                for path in paths
-                    .into_iter()
-                    .filter(|path| legacy_obs_path_is_managed(path))
-                {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            let _ = std::fs::remove_file(self.data_dir.join("obs-install.json"));
-        }
         if let Some(installer) = manifest.maintenance_installer {
-            if installer != std::env::current_exe().unwrap_or_default() {
+            if !paths_equal(&installer, &std::env::current_exe().unwrap_or_default()) {
                 let _ = std::fs::remove_file(installer);
             }
         }
@@ -1703,6 +1852,51 @@ impl Installer {
             "Uninstall completed successfully",
         ));
         Ok(())
+    }
+
+    fn remove_managed_obs_files_in(&self, program_data: &Path) -> Result<bool> {
+        let marker = self.data_dir.join("obs-install.json");
+        let Ok(bytes) = read_bounded_file(&marker, MAX_OBS_MARKER_BYTES) else {
+            return Ok(false);
+        };
+        if let Ok(record) = serde_json::from_slice::<ObsInstallManifest>(&bytes) {
+            if obs_record_paths_are_managed_in(&record, program_data) {
+                remove_existing_managed_file(&record.plugin)
+                    .context("remove managed OBS plugin DLL")?;
+                remove_existing_managed_file(&record.locale)
+                    .context("remove managed OBS plugin locale")?;
+            }
+        } else if let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) {
+            // Alpha manifests used a two-path array in the legacy OBS
+            // layout. Only retain cleanup for the two known filenames
+            // beneath an OBS plugin directory.
+            for path in paths
+                .into_iter()
+                .filter(|path| legacy_obs_path_is_managed_in(path, program_data))
+            {
+                remove_existing_managed_file(&path).context("remove legacy OBS plugin file")?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn remove_firewall_rule(runtime: &Path) -> Result<()> {
+        match Self::configure_firewall(runtime, false, false) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if !crate::update::process_is_elevated().unwrap_or(false) {
+                    return Err(error).context(
+                        "removing the Windows Firewall rule requires administrator elevation",
+                    );
+                }
+                if error_requires_elevation(&error) {
+                    return Err(error);
+                }
+                // Already elevated and netsh returned a non-permission failure
+                // (for example, the user already deleted the rule manually).
+                Ok(())
+            }
+        }
     }
 
     /// Program-scoped UDP access lets the host choose a port in-game without
@@ -1760,7 +1954,7 @@ impl Installer {
         let executable = wide(std::env::current_exe()?.as_os_str());
         let combined = format!(
             "{arguments} --operation-file {}",
-            quote_windows(status_path)
+            quote_windows_path(status_path)
         );
         let arguments = wide(combined);
         // Populate the Win32 request atomically so every pointer remains tied to
@@ -1846,18 +2040,14 @@ impl Installer {
         {
             let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BeatblockOnline";
             let current = std::env::current_exe()?;
-            let exe = manifest
-                .maintenance_installer
-                .as_ref()
-                .unwrap_or(&current)
-                .display()
-                .to_string();
+            let exe_path = manifest.maintenance_installer.as_ref().unwrap_or(&current);
+            let exe = exe_path.display().to_string();
             for (name, value) in [
                 ("DisplayName", "Beatblock Online".to_string()),
                 ("DisplayVersion", env!("CARGO_PKG_VERSION").to_string()),
                 ("Publisher", "Beatblock Online".to_string()),
-                ("DisplayIcon", exe.clone()),
-                ("UninstallString", format!("\"{exe}\" --uninstall-now")),
+                ("DisplayIcon", exe),
+                ("UninstallString", uninstall_registry_command(exe_path)),
             ] {
                 let mut command = std::process::Command::new("reg.exe");
                 command.args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &value, "/f"]);
@@ -1922,13 +2112,15 @@ impl Installer {
         let backup_root = self.data_dir.join("backups");
         if let Some(path) = manifest.lovely_backup.as_ref() {
             let expected = backup_root.join(backup_name_for(&manifest.game_directory));
-            if !paths_equal(path, &expected) {
+            let legacy = backup_root.join(legacy_backup_name_for(&manifest.game_directory));
+            if !paths_equal(path, &expected) && !paths_equal(path, &legacy) {
                 bail!("installation manifest names an unmanaged Lovely backup");
             }
         }
         if let Some(path) = manifest.steam_app_id_backup.as_ref() {
             let expected = backup_root.join(app_id_backup_name_for(&manifest.game_directory));
-            if !paths_equal(path, &expected) {
+            let legacy = backup_root.join(legacy_app_id_backup_name_for(&manifest.game_directory));
+            if !paths_equal(path, &expected) && !paths_equal(path, &legacy) {
                 bail!("installation manifest names an unmanaged Steam app-id backup");
             }
         }
@@ -2112,14 +2304,12 @@ fn validate_staged_payload(directory: &Path, distribution: Distribution) -> Resu
         }
     }
     let adapter = match distribution {
-        Distribution::Standalone => vec!["lovely/bootstrap.toml"],
-        Distribution::BeatblockPlus => {
-            vec!["mod.json", "main.lua", "config.lua", "states/Online.lua"]
-        }
+        Distribution::Standalone => STANDALONE_ADAPTER_PAYLOAD,
+        Distribution::BeatblockPlus => BEATBLOCK_PLUS_ADAPTER_PAYLOAD,
     };
-    for relative in adapter {
-        if !directory.join(relative).is_file() {
-            bail!("staged adapter is missing {relative}");
+    for (relative, bytes) in adapter {
+        if !file_matches(&directory.join(relative), bytes) {
+            bail!("staged adapter failed verification: {relative}");
         }
     }
     validate_online_recovery_contract(directory)?;
@@ -2229,12 +2419,33 @@ impl FileRollback {
     }
 }
 
+fn normalized_backup_key(game_directory: &Path) -> String {
+    game_directory
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/'])
+        .replace('/', r"\")
+        .to_ascii_lowercase()
+}
+
 fn backup_name_for(game_directory: &Path) -> String {
-    let hash = hex::encode(Sha256::digest(game_directory.to_string_lossy().as_bytes()));
+    let key = normalized_backup_key(game_directory);
+    let hash = hex::encode(Sha256::digest(key.as_bytes()));
     format!("version-{}.before-bbt.dll", &hash[..12])
 }
 
 fn app_id_backup_name_for(game_directory: &Path) -> String {
+    let key = normalized_backup_key(game_directory);
+    let hash = hex::encode(Sha256::digest(key.as_bytes()));
+    format!("steam-appid-{}.before-bbt.txt", &hash[..12])
+}
+
+fn legacy_backup_name_for(game_directory: &Path) -> String {
+    let hash = hex::encode(Sha256::digest(game_directory.to_string_lossy().as_bytes()));
+    format!("version-{}.before-bbt.dll", &hash[..12])
+}
+
+fn legacy_app_id_backup_name_for(game_directory: &Path) -> String {
     let hash = hex::encode(Sha256::digest(game_directory.to_string_lossy().as_bytes()));
     format!("steam-appid-{}.before-bbt.txt", &hash[..12])
 }
@@ -2376,9 +2587,130 @@ fn read_operation_progress(path: &Path) -> Option<OperationProgress> {
     serde_json::from_slice(&bytes).ok()
 }
 
-#[cfg(windows)]
-fn quote_windows(path: &Path) -> String {
-    format!("\"{}\"", path.display())
+fn should_write_temp_launch_app_id(steam_managed: bool, app_id_path: &Path) -> bool {
+    !steam_managed && !app_id_path.is_file()
+}
+
+fn lovely_log_matches_game_directory(log_text: &str, selected: &Path) -> bool {
+    let exact = format!("Game directory is at {:?}", selected);
+    if log_text.contains(&exact) {
+        return true;
+    }
+    log_text.lines().any(|line| {
+        line.split_once("Game directory is at ")
+            .and_then(|(_, rest)| parse_debug_quoted_path(rest.trim()))
+            .is_some_and(|logged| paths_equal(&logged, selected))
+    })
+}
+
+fn parse_debug_quoted_path(value: &str) -> Option<PathBuf> {
+    let Some(rest) = value.strip_prefix('"') else {
+        let trimmed = value.trim();
+        return (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    };
+    let mut output = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(PathBuf::from(output)),
+            '\\' => match chars.next()? {
+                '\\' => output.push('\\'),
+                '"' => output.push('"'),
+                '\'' => output.push('\''),
+                'n' => output.push('\n'),
+                'r' => output.push('\r'),
+                't' => output.push('\t'),
+                '0' => output.push('\0'),
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    for next in chars.by_ref() {
+                        if next == '}' {
+                            break;
+                        }
+                        hex.push(next);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    output.push(char::from_u32(code)?);
+                }
+                other => {
+                    output.push('\\');
+                    output.push(other);
+                }
+            },
+            other => output.push(other),
+        }
+    }
+    None
+}
+
+fn remove_existing_managed_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn error_requires_elevation(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(5 | 740))
+            {
+                return true;
+            }
+        }
+        let m = cause.to_string().to_ascii_lowercase();
+        m.contains("access is denied")
+            || m.contains("permission denied")
+            || m.contains("requires administrator")
+            || m.contains("requires elevation")
+            || m.contains("run as administrator")
+    })
+}
+
+fn uninstall_registry_command(exe_path: &Path) -> String {
+    format!("{} --uninstall", quote_windows_path(exe_path))
+}
+
+/// Quotes a command-line argument according to Windows CRT / CommandLineToArgvW
+/// rules so trailing backslashes and embedded quotes never corrupt subsequent
+/// arguments across ShellExecuteExW or registry commands.
+pub fn quote_windows_arg(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
+
+pub fn quote_windows_path(path: &Path) -> String {
+    quote_windows_arg(&path.to_string_lossy())
 }
 
 #[cfg(windows)]
@@ -2484,19 +2816,60 @@ fn obs_program_data_paths(program_data: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
+fn obs_portable_paths(obs_directory: &Path) -> (PathBuf, PathBuf) {
+    (
+        obs_directory.join("obs-plugins/64bit/beatblock-online-obs.dll"),
+        obs_directory.join("data/obs-plugins/beatblock-online-obs/locale/en-US.ini"),
+    )
+}
+
+fn obs_directory_is_portable(obs_directory: &Path) -> bool {
+    // OBS accepts both spellings; the official Windows ZIP workflow commonly
+    // uses `portable_mode.txt`. Avoid treating every custom path as portable,
+    // because a normally configured unpacked copy still loads ProgramData.
+    obs_directory.join("portable_mode.txt").is_file()
+        || obs_directory.join("portable_mode").is_file()
+}
+
+fn obs_install_paths(obs_directory: &Path, program_data: &Path) -> (PathBuf, PathBuf) {
+    if obs_directory_is_portable(obs_directory) {
+        obs_portable_paths(obs_directory)
+    } else {
+        obs_program_data_paths(program_data)
+    }
+}
+
 fn configured_program_data() -> PathBuf {
     std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
+#[cfg(test)]
 fn obs_record_paths_are_managed(record: &ObsInstallManifest) -> bool {
-    let (plugin, locale) = obs_program_data_paths(&configured_program_data());
+    obs_record_paths_are_managed_in(record, &configured_program_data())
+}
+
+fn obs_record_paths_are_managed_in(record: &ObsInstallManifest, program_data: &Path) -> bool {
+    let (plugin, locale) = obs_program_data_paths(program_data);
+    if paths_equal(&record.plugin, &plugin) && paths_equal(&record.locale, &locale) {
+        return true;
+    }
+    // Portable cleanup is allowed only while the recorded root still validates
+    // as the same portable OBS installation. This prevents a forged elevated
+    // marker from turning uninstall into an arbitrary two-file deletion.
+    let Some(obs_directory) = normalize_obs_directory(&record.obs_directory) else {
+        return false;
+    };
+    if !obs_directory_is_portable(&obs_directory) {
+        return false;
+    }
+    let (plugin, locale) = obs_portable_paths(&obs_directory);
     paths_equal(&record.plugin, &plugin) && paths_equal(&record.locale, &locale)
 }
 
-fn legacy_obs_path_is_managed(path: &Path) -> bool {
-    let root = configured_program_data().join("obs-studio/plugins/beatblock-together-obs");
+fn legacy_obs_path_is_managed_in(path: &Path, program_data: &Path) -> bool {
+    let root = program_data.join("obs-studio/plugins/beatblock-together-obs");
     [
         root.join("bin/64bit/beatblock-together-obs.dll"),
         root.join("data/locale/en-US.ini"),
@@ -2628,10 +3001,22 @@ fn find_beatblock_plus(mods: &Path) -> bool {
         return false;
     };
     entries.filter_map(Result::ok).any(|entry| {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("BeatblockOnline")
+        {
+            return false;
+        }
         let manifest = entry.path().join("mod.json");
         std::fs::read_to_string(manifest)
             .ok()
-            .is_some_and(|value| value.contains("beatblock-plus"))
+            .and_then(|value| {
+                let trimmed = value.strip_prefix('\u{feff}').unwrap_or(&value);
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            })
+            .and_then(|json| json.get("id")?.as_str().map(|id| id == "beatblock-plus"))
+            .unwrap_or(false)
     })
 }
 
@@ -2703,11 +3088,16 @@ mod tests {
 
     #[test]
     fn detector_accepts_isolated_test_game_shape() {
-        let root = std::env::var_os("BBT_GAME_FIXTURE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test/Beatblock")
-            });
+        let explicit_fixture = std::env::var_os("BBT_GAME_FIXTURE").map(PathBuf::from);
+        let root = explicit_fixture.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("bbt-isolated-game-shape-{}", rand::random::<u64>()))
+        });
+        // A plain `cargo test` must not depend on a developer's ignored .test
+        // directory. An explicitly supplied physical fixture is still useful,
+        // while the default path now exercises the same shape in isolation.
+        if explicit_fixture.is_none() {
+            fake_game(&root);
+        }
         assert!(validate_game_directory(&root).is_ok());
         let installer = Installer::with_mods_directory(
             root.join(".bbt-test-data"),
@@ -2716,6 +3106,9 @@ mod tests {
         let inspection = installer.inspect_target(&root);
         assert!(inspection.compatible_layout);
         assert_eq!(inspection.components[0].label, "Compatible");
+        if explicit_fixture.is_none() {
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
@@ -2904,6 +3297,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(manifest.distribution, Distribution::Standalone);
+        assert!(manifest.lovely_owned);
         assert!(!manifest.firewall_installed);
         assert!(!legacy_runtime.exists());
         assert!(!legacy_mod.exists());
@@ -3545,6 +3939,92 @@ mod tests {
     }
 
     #[test]
+    fn portable_obs_uses_selected_local_plugin_layout() {
+        let root =
+            std::env::temp_dir().join(format!("bbt-portable-plugin-{}", rand::random::<u64>()));
+        let data = root.join("data");
+        let obs = root.join("Portable OBS");
+        let executable = obs.join("bin/64bit/obs64.exe");
+        let program_data = root.join("ProgramData");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(executable, b"portable OBS fixture").unwrap();
+        std::fs::write(obs.join("portable_mode.txt"), b"").unwrap();
+        let installer = Installer::with_mods_directory(data.clone(), root.join("mods"));
+
+        let installed = installer
+            .install_obs_plugin_into(obs.clone(), &program_data)
+            .unwrap();
+        let (plugin, locale) = obs_portable_paths(&obs);
+        assert_eq!(installed, plugin);
+        assert!(file_matches(&plugin, OBS_PLUGIN_PAYLOAD));
+        assert!(file_matches(
+            &locale,
+            include_bytes!("../../obs-plugin/data/locale/en-US.ini")
+        ));
+        assert!(!obs_program_data_paths(&program_data).0.exists());
+        let record: ObsInstallManifest =
+            serde_json::from_slice(&std::fs::read(data.join("obs-install.json")).unwrap()).unwrap();
+        assert!(obs_record_paths_are_managed(&record));
+        assert!(installer.obs_plugin_ready());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn portable_obs_repair_and_uninstall_use_local_plugin_layout() {
+        let root = std::env::temp_dir().join(format!(
+            "bbt-portable-obs-lifecycle-{}",
+            rand::random::<u64>()
+        ));
+        let game = root.join("game");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        let obs = root.join("Portable OBS");
+        let program_data = root.join("ProgramData");
+        fake_game(&game);
+        std::fs::write(game.join("version.dll"), fake_compatible_lovely()).unwrap();
+        std::fs::create_dir_all(obs.join("bin/64bit")).unwrap();
+        std::fs::write(obs.join("bin/64bit/obs64.exe"), b"portable OBS fixture").unwrap();
+        std::fs::write(obs.join("portable_mode"), b"").unwrap();
+        let installer = Installer::with_mods_directory(data.clone(), mods.clone());
+
+        install_isolated(
+            &installer,
+            &game,
+            Some(Distribution::Standalone),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let obs_payload = fake_valid_obs_payload(b"portable-v1");
+        let installed = installer
+            .stage_obs_plugin_into_with_payload(obs.clone(), &program_data, &obs_payload)
+            .unwrap()
+            .commit();
+        let (plugin, locale) = obs_portable_paths(&obs);
+        assert_eq!(installed, plugin);
+        assert!(!obs_program_data_paths(&program_data).0.exists());
+
+        // Repair updates the portable plugin in place when corrupted.
+        std::fs::write(&plugin, b"corrupt-portable-obs").unwrap();
+        installer
+            .repair_with_progress_in(false, &program_data, &obs_payload, |_| {})
+            .unwrap();
+        assert!(file_matches(&plugin, &obs_payload));
+        assert!(file_matches(
+            &locale,
+            include_bytes!("../../obs-plugin/data/locale/en-US.ini")
+        ));
+
+        // Uninstall cleans up the portable plugin files and obs-install.json.
+        installer
+            .uninstall_with_progress_in(false, false, &program_data, |_| {})
+            .unwrap();
+        assert!(!plugin.exists());
+        assert!(!locale.exists());
+        assert!(!data.join("obs-install.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn manual_obs_location_accepts_portable_root_and_nearby_paths() {
         let root = std::env::temp_dir().join(format!("bbt-portable-obs-{}", rand::random::<u64>()));
         let executable = root.join("bin/64bit/obs64.exe");
@@ -3671,6 +4151,386 @@ mod tests {
         assert_eq!(obs.state, ComponentState::Ready);
         assert_eq!(obs.label, "Installed");
         assert_eq!(obs.details, "Installed and hash verified");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn fake_compatible_lovely() -> Vec<u8> {
+        let mut bytes = b"MZ".to_vec();
+        bytes.extend_from_slice(b"third-party signed lovely-injector fixture");
+        bytes
+    }
+
+    fn fake_valid_obs_payload(tag: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 4096];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes.extend_from_slice(b"obs_module_load\0obs_module_ver\0obs_module_set_pointer\0");
+        bytes.extend_from_slice(tag);
+        bytes
+    }
+
+    #[test]
+    fn reinstalling_with_different_path_casing_preserves_files_and_normalizes_backups() {
+        assert_eq!(
+            backup_name_for(Path::new(r"C:\Games\Beatblock")),
+            backup_name_for(Path::new(r"c:/games/beatblock/"))
+        );
+        assert_eq!(
+            app_id_backup_name_for(Path::new(r"C:\Games\Beatblock")),
+            app_id_backup_name_for(Path::new(r"c:\games\beatblock\"))
+        );
+
+        let root = std::env::temp_dir().join(format!("bbt-case-path-{}", rand::random::<u64>()));
+        let game = root.join("Beatblock");
+        let game_upper = root.join("BEATBLOCK");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        fake_game(&game);
+        let compatible = fake_compatible_lovely();
+        std::fs::write(game.join("version.dll"), &compatible).unwrap();
+        let installer = Installer::with_mods_directory(data.clone(), mods.clone());
+
+        let first = install_isolated(
+            &installer,
+            &game,
+            Some(Distribution::Standalone),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(game.join("version.dll").is_file());
+        assert_eq!(
+            std::fs::read(game.join("steam_appid.txt")).unwrap(),
+            b"3045200\n"
+        );
+
+        // On case-insensitive Windows filesystems, differently cased paths refer
+        // to the same installation and must never trigger Move cleanup.
+        if paths_equal(&game, &game_upper) {
+            let inspection = installer.inspect_target(&game_upper);
+            assert!(inspection.managed_elsewhere.is_none());
+            assert_eq!(inspection.install_state, "READY");
+
+            install_isolated(
+                &installer,
+                &game_upper,
+                Some(Distribution::Standalone),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert!(game.join("version.dll").is_file());
+            assert_eq!(
+                std::fs::read(game.join("steam_appid.txt")).unwrap(),
+                b"3045200\n"
+            );
+        }
+
+        // Legacy manifests hashed from unnormalized path strings remain readable.
+        let mut legacy_manifest = first;
+        let legacy_backup = data
+            .join("backups")
+            .join(legacy_backup_name_for(&legacy_manifest.game_directory));
+        std::fs::create_dir_all(legacy_backup.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_backup, &compatible).unwrap();
+        legacy_manifest.lovely_backup = Some(legacy_backup);
+        std::fs::write(
+            installer.manifest_path(),
+            serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(installer.load_manifest().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_propagates_permission_denied_before_deleting_manifests() {
+        let root =
+            std::env::temp_dir().join(format!("bbt-uninstall-perm-{}", rand::random::<u64>()));
+        let game = root.join("game");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        let obs = root.join("obs-studio");
+        let program_data = root.join("ProgramData");
+        fake_game(&game);
+        std::fs::write(game.join("version.dll"), fake_compatible_lovely()).unwrap();
+        std::fs::create_dir_all(obs.join("bin/64bit")).unwrap();
+        std::fs::write(obs.join("bin/64bit/obs64.exe"), b"obs").unwrap();
+        let installer = Installer::with_mods_directory(data.clone(), mods.clone());
+
+        install_isolated(
+            &installer,
+            &game,
+            Some(Distribution::Standalone),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let obs_payload = fake_valid_obs_payload(b"v1");
+        let plugin = installer
+            .stage_obs_plugin_into_with_payload(obs, &program_data, &obs_payload)
+            .unwrap()
+            .commit();
+
+        // Replace the plugin path with a directory so std::fs::remove_file
+        // returns genuine PermissionDenied (ERROR_ACCESS_DENIED) on Windows.
+        std::fs::remove_file(&plugin).unwrap();
+        std::fs::create_dir(&plugin).unwrap();
+
+        let err = installer
+            .uninstall_with_progress_in(false, false, &program_data, |_| {})
+            .unwrap_err();
+        assert!(error_requires_elevation(&err));
+        assert!(data.join("install-manifest.json").is_file());
+        assert!(data.join("obs-install.json").is_file());
+        assert!(mods.join("BeatblockOnline").is_dir());
+
+        std::fs::remove_dir(&plugin).unwrap();
+        std::fs::write(&plugin, &obs_payload).unwrap();
+
+        installer
+            .uninstall_with_progress_in(false, false, &program_data, |_| {})
+            .unwrap();
+        assert!(!plugin.exists());
+        assert!(!data.join("obs-install.json").exists());
+        assert!(!data.join("install-manifest.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn uninstall_registry_command_launches_interactive_uninstall_flow() {
+        let exe = Path::new(
+            r"C:\Users\Player\AppData\Local\BeatblockOnline\installer\BeatblockOnlineInstaller.exe",
+        );
+        let command = uninstall_registry_command(exe);
+        assert_eq!(
+            command,
+            r#""C:\Users\Player\AppData\Local\BeatblockOnline\installer\BeatblockOnlineInstaller.exe" --uninstall"#
+        );
+        assert!(!command.contains("--uninstall-now"));
+    }
+
+    #[test]
+    fn repair_fixes_broken_managed_obs_plugin_and_inspection_flags_it() {
+        let root = std::env::temp_dir().join(format!("bbt-repair-obs-{}", rand::random::<u64>()));
+        let game = root.join("game");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        let obs = root.join("obs-studio");
+        let program_data = root.join("ProgramData");
+        fake_game(&game);
+        std::fs::write(game.join("version.dll"), fake_compatible_lovely()).unwrap();
+        std::fs::create_dir_all(obs.join("bin/64bit")).unwrap();
+        std::fs::write(obs.join("bin/64bit/obs64.exe"), b"obs").unwrap();
+        let installer = Installer::with_mods_directory(data.clone(), mods.clone());
+
+        install_isolated(
+            &installer,
+            &game,
+            Some(Distribution::Standalone),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let obs_payload = fake_valid_obs_payload(b"v2");
+        let plugin = installer
+            .stage_obs_plugin_into_with_payload(obs, &program_data, &obs_payload)
+            .unwrap()
+            .commit();
+
+        // Corrupt the installed OBS DLL.
+        std::fs::write(&plugin, b"corrupt-obs-dll").unwrap();
+        assert!(!installer.obs_plugin_ready_for(&obs_payload));
+
+        let inspection = installer.inspect_target(&game);
+        assert!(inspection.repair_required);
+        assert_eq!(inspection.install_state, "REPAIR REQUIRED");
+        assert!(inspection
+            .components
+            .iter()
+            .any(|c| c.name == "OBS video/audio plugin" && c.state == ComponentState::Broken));
+
+        installer
+            .repair_with_progress_in(false, &program_data, &obs_payload, |_| {})
+            .unwrap();
+        assert!(file_matches(&plugin, &obs_payload));
+        assert!(installer.obs_plugin_ready_for(&obs_payload));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launch_verification_skips_steam_appid_and_matches_formatted_paths() {
+        let root = std::env::temp_dir().join(format!("bbt-launch-check-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let missing = root.join("steam_appid.txt");
+        assert!(!should_write_temp_launch_app_id(true, &missing));
+        assert!(should_write_temp_launch_app_id(false, &missing));
+        std::fs::write(&missing, b"3045200\n").unwrap();
+        assert!(!should_write_temp_launch_app_id(false, &missing));
+
+        let log = "2026-04-01 [INFO] Game directory is at \"C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Beatblock\"\n2026-04-01 [INFO] Initialization complete\n";
+        assert!(lovely_log_matches_game_directory(
+            log,
+            Path::new(r"c:\program files (x86)\steam\steamapps\common\beatblock\")
+        ));
+        assert!(lovely_log_matches_game_directory(
+            log,
+            Path::new("C:/Program Files (x86)/Steam/steamapps/common/Beatblock/")
+        ));
+        assert!(!lovely_log_matches_game_directory(
+            log,
+            Path::new(r"D:\Other\Beatblock")
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn quote_windows_path_escapes_trailing_backslashes_and_quotes() {
+        assert_eq!(
+            quote_windows_path(Path::new(r"C:\Program Files\Beatblock")),
+            r#""C:\Program Files\Beatblock""#
+        );
+        assert_eq!(
+            quote_windows_path(Path::new(r"C:\Program Files\Beatblock\")),
+            r#""C:\Program Files\Beatblock\\""#
+        );
+        assert_eq!(
+            quote_windows_path(Path::new(r"C:\Program Files\Beatblock\\")),
+            r#""C:\Program Files\Beatblock\\\\""#
+        );
+        assert_eq!(quote_windows_arg(r#"a\"b\"#), r#""a\\\"b\\""#);
+    }
+
+    #[test]
+    fn restore_preserves_owned_lovely_when_other_lovely_mods_exist() {
+        let root =
+            std::env::temp_dir().join(format!("bbt-restore-other-{}", rand::random::<u64>()));
+        let game = root.join("game");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        fake_game(&game);
+        std::fs::create_dir_all(mods.join("OtherMod/lovely")).unwrap();
+        std::fs::create_dir_all(mods.join("BeatblockOnline")).unwrap();
+        std::fs::write(game.join("version.dll"), fake_compatible_lovely()).unwrap();
+        std::fs::write(game.join("steam_appid.txt"), b"3045200\n").unwrap();
+        let installer = Installer::with_mods_directory(data, mods.clone());
+        installer
+            .save_manifest(&InstallManifest {
+                version: "test".into(),
+                game_directory: game.clone(),
+                mods_directory: mods.clone(),
+                distribution: Distribution::Standalone,
+                installed_files: vec![],
+                lovely_owned: true,
+                lovely_backup: None,
+                steam_app_id_owned: true,
+                steam_app_id_backup: None,
+                runtime_path: None,
+                maintenance_installer: None,
+                firewall_installed: false,
+                firewall_public: false,
+                file_hashes: Default::default(),
+                lovely_original_sha256: None,
+            })
+            .unwrap();
+
+        installer.restore_with_progress(|_| {}).unwrap();
+        assert!(game.join("version.dll").is_file());
+        assert!(!game.join("steam_appid.txt").exists());
+        assert!(!mods.join("BeatblockOnline").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preserved_third_party_lovely_does_not_show_attention_warning() {
+        let root =
+            std::env::temp_dir().join(format!("bbt-preserved-lovely-{}", rand::random::<u64>()));
+        let game = root.join("game");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        fake_game(&game);
+        std::fs::write(game.join("version.dll"), fake_compatible_lovely()).unwrap();
+        let installer = Installer::with_mods_directory(data, mods);
+        install_isolated(
+            &installer,
+            &game,
+            Some(Distribution::Standalone),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let inspection = installer.inspect_target(&game);
+        assert_eq!(inspection.install_state, "READY");
+        let lovely = inspection
+            .components
+            .iter()
+            .find(|c| c.name == "Lovely injector")
+            .unwrap();
+        assert_eq!(lovely.state, ComponentState::Ready);
+        assert_eq!(lovely.label, "Compatible");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn find_beatblock_plus_parses_json_id_and_ignores_unrelated_mentions() {
+        let root = std::env::temp_dir().join(format!("bbt-plus-json-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(root.join("SomeMod")).unwrap();
+        std::fs::write(
+            root.join("SomeMod/mod.json"),
+            r#"{"id":"some-mod","description":"compatible with beatblock-plus"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("BeatblockOnline")).unwrap();
+        std::fs::write(
+            root.join("BeatblockOnline/mod.json"),
+            r#"{"id":"beatblock-plus"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("BrokenMod")).unwrap();
+        std::fs::write(
+            root.join("BrokenMod/mod.json"),
+            r#"not-json beatblock-plus"#,
+        )
+        .unwrap();
+        assert!(!find_beatblock_plus(&root));
+
+        std::fs::create_dir_all(root.join("BeatblockPlus")).unwrap();
+        std::fs::write(
+            root.join("BeatblockPlus/mod.json"),
+            "\u{feff}{\"id\":\"beatblock-plus\",\"version\":\"2.1.0\"}",
+        )
+        .unwrap();
+        assert!(find_beatblock_plus(&root));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn beatblock_plus_adapter_inspection_verifies_file_hashes() {
+        let root = std::env::temp_dir().join(format!("bbt-plus-hash-{}", rand::random::<u64>()));
+        let game = root.join("game");
+        let data = root.join("data");
+        let mods = root.join("mods");
+        fake_game(&game);
+        std::fs::write(game.join("version.dll"), fake_compatible_lovely()).unwrap();
+        std::fs::create_dir_all(mods.join("BeatblockPlus")).unwrap();
+        std::fs::write(
+            mods.join("BeatblockPlus/mod.json"),
+            r#"{"id":"beatblock-plus","version":"2.1.0"}"#,
+        )
+        .unwrap();
+        let installer = Installer::with_mods_directory(data, mods.clone());
+        install_isolated(
+            &installer,
+            &game,
+            Some(Distribution::BeatblockPlus),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(installer.inspect_target(&game).install_state, "READY");
+
+        std::fs::write(mods.join("BeatblockOnline/main.lua"), b"-- tampered").unwrap();
+        let inspection = installer.inspect_target(&game);
+        assert!(inspection.repair_required);
+        assert!(inspection
+            .components
+            .iter()
+            .any(|c| c.name == "In-game adapter" && c.state == ComponentState::Broken));
         let _ = std::fs::remove_dir_all(root);
     }
 }
