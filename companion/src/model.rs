@@ -50,7 +50,8 @@ pub enum RestartModifier {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoomModifiers {
-    pub rate: f32,
+    #[serde(deserialize_with = "deserialize_modifier_rate")]
+    pub rate: f64,
     pub vfx: VfxModifier,
     pub taps: TapModifier,
     pub sides: SideModifier,
@@ -71,6 +72,25 @@ impl Default for RoomModifiers {
     }
 }
 
+fn normalize_modifier_rate(rate: f64) -> f64 {
+    if rate.is_finite() && (0.5..=5.0).contains(&rate) {
+        let tenths = rate * 10.0;
+        let rounded = tenths.round();
+        if (tenths - rounded).abs() <= 0.0001 {
+            return rounded / 10.0;
+        }
+    }
+    rate
+}
+
+fn deserialize_modifier_rate<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let rate = f64::deserialize(deserializer)?;
+    Ok(normalize_modifier_rate(rate))
+}
+
 impl RoomModifiers {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.rate.is_finite() || !(0.5..=5.0).contains(&self.rate) {
@@ -81,6 +101,12 @@ impl RoomModifiers {
             anyhow::bail!("modifier rate must use 0.1 increments");
         }
         Ok(())
+    }
+
+    pub fn normalized(mut self) -> anyhow::Result<Self> {
+        self.validate()?;
+        self.rate = normalize_modifier_rate(self.rate);
+        Ok(self)
     }
 }
 pub const DEFAULT_HOST_PORT: u16 = 32145;
@@ -323,9 +349,11 @@ impl ScoreTotals {
         if self.current_max_hits == 0 {
             return 100.0;
         }
-        let numerator =
-            self.current_max_hits as f64 - self.misses as f64 - self.barelies as f64 / 4.0;
-        ((numerator.max(0.0) / self.current_max_hits as f64 * 100.0) * 100.0).floor() / 100.0
+        let max_quarters = u128::from(self.current_max_hits) * 4;
+        let penalty_quarters = u128::from(self.misses) * 4 + u128::from(self.barelies);
+        let num_quarters = max_quarters.saturating_sub(penalty_quarters);
+        let basis_points = (num_quarters * 10_000) / max_quarters;
+        basis_points as f64 / 100.0
     }
 }
 
@@ -341,13 +369,14 @@ pub struct Participant {
     pub verified: bool,
     pub progress: f64,
     pub accuracy: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<u32>,
     pub set_total: f64,
     pub totals: ScoreTotals,
     pub validity: RunValidity,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sequence: Option<u64>,
     #[serde(default)]
     pub commentator_access: bool,
@@ -478,8 +507,11 @@ pub struct AutoplayAudioState {
 #[serde(rename_all = "camelCase")]
 pub struct BroadcastSlotPlan {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_source_id: Option<u32>,
     pub mode: RendererMode,
     pub width: u32,
@@ -567,6 +599,7 @@ impl BroadcastPlan {
 pub struct CommentatorMirrorStatus {
     pub enabled: bool,
     pub healthy_slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub updated_at_ms: u64,
 }
@@ -747,6 +780,18 @@ mod tests {
         let participant_json = serde_json::to_value(&participant).expect("serialize participant");
         assert!(participant_json.get("rank").is_none());
         assert!(participant_json.get("invalidReason").is_none());
+        assert!(participant_json.get("lastSequence").is_none());
+
+        let plan_json = serde_json::to_value(BroadcastPlan::empty()).expect("serialize plan");
+        for slot in plan_json["slots"].as_array().expect("slots array") {
+            for field in ["participantId", "participantName", "renderSourceId"] {
+                assert!(slot.get(field).is_none(), "{field} must be omitted");
+            }
+        }
+
+        let mirror_json = serde_json::to_value(CommentatorMirrorStatus::default())
+            .expect("serialize commentator mirror status");
+        assert!(mirror_json.get("error").is_none());
 
         let room = RoomSnapshot {
             id: "room".into(),
@@ -804,5 +849,45 @@ mod tests {
             "restartOn":"none"
         }))
         .is_err());
+
+        let exact = RoomModifiers {
+            rate: 1.7,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&exact).expect("serialize room modifiers");
+        assert_eq!(encoded["rate"], json!(1.7));
+
+        let legacy_f32: RoomModifiers = serde_json::from_value(json!({
+            "rate": 1.7000000476837158_f64,
+            "vfx": "full",
+            "taps": "default",
+            "sides": "default",
+            "barelies": "default",
+            "restartOn": "none"
+        }))
+        .expect("deserialize f32-originated rate");
+        assert_eq!(legacy_f32.rate, 1.7);
+        assert!(legacy_f32.validate().is_ok());
+    }
+
+    #[test]
+    fn exact_integer_accuracy_avoids_floating_point_truncation() {
+        let accuracy = |current_max_hits, misses, barelies| {
+            ScoreTotals {
+                current_max_hits,
+                misses,
+                barelies,
+                ..ScoreTotals::default()
+            }
+            .accuracy()
+        };
+        assert_eq!(accuracy(100, 43, 0), 57.0);
+        assert_eq!(accuracy(100, 42, 0), 58.0);
+        assert_eq!(accuracy(100, 71, 0), 29.0);
+        assert_eq!(accuracy(200, 86, 0), 57.0);
+        assert_eq!(accuracy(100, 0, 1), 99.75);
+        assert_eq!(accuracy(3, 1, 0), 66.66);
+        assert_eq!(accuracy(100, 150, 0), 0.0);
+        assert_eq!(accuracy(0, 0, 0), 100.0);
     }
 }

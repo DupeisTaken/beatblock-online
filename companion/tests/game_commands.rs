@@ -371,7 +371,7 @@ async fn appending_a_setlist_chart_preserves_the_active_chart_and_host_verificat
 }
 
 #[tokio::test]
-async fn removing_the_active_setlist_chart_updates_the_active_game_path() {
+async fn active_setlist_chart_is_protected_and_future_removal_keeps_active_game_path() {
     let root = temporary("game-command-remove-active");
     let app = AppState::new(
         root.clone(),
@@ -403,12 +403,14 @@ async fn removing_the_active_setlist_chart_updates_the_active_game_path() {
         .await
         .unwrap();
     }
-    app.remove_setlist(0).await.unwrap();
+    assert!(app.remove_setlist(0).await.is_err());
+    app.remove_setlist(1).await.unwrap();
     let snapshot = app.room.read().await.snapshot.clone();
-    assert_eq!(snapshot.chart.as_ref().unwrap().song_name, "Second");
+    assert_eq!(snapshot.setlist.len(), 1);
+    assert_eq!(snapshot.chart.as_ref().unwrap().song_name, "First");
     assert_eq!(
         app.selected_chart_path.read().await.as_deref(),
-        Some("Custom Levels/Second/")
+        Some("Custom Levels/First/")
     );
     let _ = std::fs::remove_dir_all(root);
 }

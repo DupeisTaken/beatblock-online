@@ -91,6 +91,7 @@ export const ParticipantSchema = Type.Object({
   totals: ScoreTotalsSchema,
   validity: RunValiditySchema,
   invalidReason: Type.Optional(Type.String({ maxLength: 512 })),
+  lastSequence: Type.Optional(Type.Integer({ minimum: 0 })),
   commentatorAccess: Type.Boolean({ default: false }),
 });
 export type Participant = Static<typeof ParticipantSchema>;
@@ -338,9 +339,12 @@ export function calculateAccuracy(
   totals: Pick<ScoreTotals, 'misses' | 'barelies' | 'currentMaxHits'>,
 ): number {
   if (totals.currentMaxHits <= 0) return 100;
-  const raw =
-    ((totals.currentMaxHits - totals.misses - totals.barelies / 4) / totals.currentMaxHits) * 100;
-  return Math.max(0, Math.floor(raw * 100) / 100);
+  const maxQuarters = BigInt(Math.trunc(totals.currentMaxHits)) * 4n;
+  const penaltyQuarters =
+    BigInt(Math.trunc(totals.misses)) * 4n + BigInt(Math.trunc(totals.barelies));
+  const numQuarters = maxQuarters > penaltyQuarters ? maxQuarters - penaltyQuarters : 0n;
+  const basisPoints = (numQuarters * 10_000n) / maxQuarters;
+  return Number(basisPoints) / 100;
 }
 
 function compareUnicodeScalars(left: string, right: string): number {

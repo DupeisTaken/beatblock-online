@@ -938,6 +938,176 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn kick_and_reject_validate_before_removing_active_racer() {
+        let root = temporary("kick-validate-order");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room = RoomEngine::host(
+            "Active".into(),
+            "Host".into(),
+            AdmissionMode::HostApproval,
+        );
+        let host = room.snapshot.host_session_id.clone();
+        let racer = room.request_join("Racer", ParticipantRole::Player).unwrap();
+        room.admit(&racer, true, ParticipantRole::Player).unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: "a".repeat(64),
+                package_name: "Chart".into(),
+                song_name: "Signal".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 100,
+                official: false,
+                transfer_mode: ChartTransferMode::VerifyOnly,
+            },
+            false,
+        )
+        .unwrap();
+        for session in [&host, &racer] {
+            room.set_verified(session, true, None).unwrap();
+            room.set_ready(session, true).unwrap();
+        }
+        room.schedule_start(false, 2_000).unwrap();
+        room.mark_playing();
+        *state.room.write().await = room;
+        state.is_host.store(true, Ordering::Release);
+        state
+            .commentator_subscribers
+            .write()
+            .await
+            .insert(racer.clone());
+        let mut events = state.events.subscribe();
+
+        assert!(state.kick(&racer).await.is_err());
+        assert!(state
+            .admit(&racer, false, ParticipantRole::Player)
+            .await
+            .is_err());
+        assert!(state.room.read().await.player(&racer).is_some());
+        assert!(state
+            .commentator_subscribers
+            .read()
+            .await
+            .contains(&racer));
+        assert!(events.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn admit_promoting_commentator_to_player_revokes_subscriptions() {
+        let root = temporary("admit-promote-commentator");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room = RoomEngine::host(
+            "Promotion".into(),
+            "Host".into(),
+            AdmissionMode::HostApproval,
+        );
+        let spectator = room
+            .request_join("Caster", ParticipantRole::Spectator)
+            .unwrap();
+        room.admit(&spectator, true, ParticipantRole::Spectator)
+            .unwrap();
+        room.set_commentator_access(&spectator, true).unwrap();
+        *state.room.write().await = room;
+        state.is_host.store(true, Ordering::Release);
+        state
+            .commentator_subscribers
+            .write()
+            .await
+            .insert(spectator.clone());
+        state
+            .commentator_statuses
+            .write()
+            .await
+            .insert(spectator.clone(), CommentatorMirrorStatus::default());
+
+        state
+            .admit(&spectator, true, ParticipantRole::Player)
+            .await
+            .unwrap();
+
+        let room = state.room.read().await;
+        let participant = room.player(&spectator).unwrap();
+        assert_eq!(participant.role, ParticipantRole::Player);
+        assert!(!participant.ready);
+        assert!(!participant.verified);
+        assert!(!participant.commentator_access);
+        drop(room);
+        assert!(!state
+            .commentator_subscribers
+            .read()
+            .await
+            .contains(&spectator));
+        assert!(!state
+            .commentator_statuses
+            .read()
+            .await
+            .contains_key(&spectator));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn expire_due_disconnects_is_noop_on_non_host_clients() {
+        let root = temporary("non-host-expiry-guard");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room = RoomEngine::host(
+            "ClientCopy".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let host = room.snapshot.host_session_id.clone();
+        let player = room
+            .request_join("Player", ParticipantRole::Player)
+            .unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: "a".repeat(64),
+                package_name: "Chart".into(),
+                song_name: "Signal".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 100,
+                official: false,
+                transfer_mode: ChartTransferMode::VerifyOnly,
+            },
+            false,
+        )
+        .unwrap();
+        for session in [&host, &player] {
+            room.set_verified(session, true, None).unwrap();
+            room.set_ready(session, true).unwrap();
+        }
+        let scheduled = room.schedule_start(false, 2_000).unwrap();
+        room.disconnect(&player);
+        *state.room.write().await = room;
+        state.is_host.store(false, Ordering::Release);
+        let mut events = state.events.subscribe();
+
+        let expired = state
+            .expire_due_disconnects(scheduled.saturating_add(60_000))
+            .await
+            .unwrap();
+        assert_eq!(expired, 0);
+        let room = state.room.read().await;
+        assert_eq!(
+            room.snapshot.lifecycle,
+            crate::model::RoomLifecycle::Countdown
+        );
+        assert_eq!(
+            room.player(&host).unwrap().validity,
+            crate::model::RunValidity::Pending
+        );
+        assert_eq!(
+            room.player(&player).unwrap().validity,
+            crate::model::RunValidity::Pending
+        );
+        drop(room);
+        assert!(events.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[derive(Clone)]
@@ -2339,6 +2509,7 @@ impl AppState {
     pub async fn admit(&self, session_id: &str, admit: bool, role: ParticipantRole) -> Result<()> {
         self.require_host()?;
         if !admit {
+            self.room.write().await.kick(session_id)?;
             let _ = self
                 .network
                 .send_to(
@@ -2350,7 +2521,6 @@ impl AppState {
                     ),
                 )
                 .await;
-            self.room.write().await.kick(session_id)?;
             self.stop_participant_renderer(session_id).await?;
             self.commentator_subscribers
                 .write()
@@ -2361,9 +2531,35 @@ impl AppState {
                 .disconnect_peer(session_id, "Join request rejected by host", false)
                 .await;
         } else {
-            self.room.write().await.admit(session_id, true, role)?;
+            let revoked_commentator = {
+                let mut room = self.room.write().await;
+                let had_commentator = room
+                    .player(session_id)
+                    .is_some_and(|participant| participant.commentator_access);
+                room.admit(session_id, true, role)?;
+                had_commentator && role != ParticipantRole::Spectator
+            };
             if role == ParticipantRole::Spectator {
                 self.stop_participant_renderer(session_id).await?;
+            } else {
+                self.commentator_subscribers
+                    .write()
+                    .await
+                    .remove(session_id);
+                self.commentator_statuses.write().await.remove(session_id);
+                if revoked_commentator {
+                    let _ = self
+                        .network
+                        .send_to(
+                            session_id,
+                            Envelope::new(
+                                "broadcast.revoked",
+                                0,
+                                json!({"reason":"Commentator access ended when the room role changed"}),
+                            ),
+                        )
+                        .await;
+                }
             }
         }
         self.broadcast_room().await
@@ -2455,6 +2651,7 @@ impl AppState {
 
     pub async fn kick(&self, session_id: &str) -> Result<()> {
         self.require_host()?;
+        self.room.write().await.kick(session_id)?;
         let _ = self
             .network
             .send_to(
@@ -2466,7 +2663,6 @@ impl AppState {
                 ),
             )
             .await;
-        self.room.write().await.kick(session_id)?;
         self.stop_participant_renderer(session_id).await?;
         self.commentator_subscribers
             .write()
@@ -2533,10 +2729,27 @@ impl AppState {
                 .await
                 .insert(chart.hash.clone(), path);
         }
-        self.room
-            .write()
-            .await
-            .lock_chart(chart, append_to_setlist)?;
+        let pruned = {
+            let mut room = self.room.write().await;
+            let before = room
+                .snapshot
+                .participants
+                .iter()
+                .map(|participant| participant.session_id.clone())
+                .collect::<Vec<_>>();
+            room.lock_chart(chart, append_to_setlist)?;
+            let remaining = room
+                .snapshot
+                .participants
+                .iter()
+                .map(|participant| participant.session_id.as_str())
+                .collect::<HashSet<_>>();
+            before
+                .into_iter()
+                .filter(|session_id| !remaining.contains(session_id.as_str()))
+                .collect::<Vec<_>>()
+        };
+        self.cleanup_pruned_participants(&pruned).await?;
         let active_hash = self
             .room
             .read()
@@ -2559,7 +2772,27 @@ impl AppState {
 
     pub async fn advance_setlist(&self) -> Result<()> {
         self.require_host()?;
-        self.room.write().await.advance_setlist()?;
+        let pruned = {
+            let mut room = self.room.write().await;
+            let before = room
+                .snapshot
+                .participants
+                .iter()
+                .map(|participant| participant.session_id.clone())
+                .collect::<Vec<_>>();
+            room.advance_setlist()?;
+            let remaining = room
+                .snapshot
+                .participants
+                .iter()
+                .map(|participant| participant.session_id.as_str())
+                .collect::<HashSet<_>>();
+            before
+                .into_iter()
+                .filter(|session_id| !remaining.contains(session_id.as_str()))
+                .collect::<Vec<_>>()
+        };
+        self.cleanup_pruned_participants(&pruned).await?;
         if let Some(hash) = self
             .room
             .read()
@@ -2574,6 +2807,21 @@ impl AppState {
         }
         self.broadcast_room().await?;
         self.relaunch_active_renderers().await;
+        Ok(())
+    }
+
+    async fn cleanup_pruned_participants(&self, pruned: &[String]) -> Result<()> {
+        for session_id in pruned {
+            self.stop_participant_renderer(session_id).await?;
+            self.commentator_subscribers
+                .write()
+                .await
+                .remove(session_id);
+            self.commentator_statuses.write().await.remove(session_id);
+            self.network
+                .disconnect_peer(session_id, "Reconnect grace period expired", false)
+                .await;
+        }
         Ok(())
     }
 
@@ -3453,6 +3701,9 @@ impl AppState {
 
     async fn broadcast_room(&self) -> Result<()> {
         self.sync_room_state().await?;
+        if !self.is_host.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let snapshot = self.room.read().await.snapshot.clone();
         let mut payload = serde_json::to_value(snapshot)?;
         if let Some(object) = payload.as_object_mut() {
@@ -3488,6 +3739,9 @@ impl AppState {
     /// leaving resumable network tokens behind after the room has removed a
     /// participant.
     pub async fn expire_due_disconnects(&self, now_ms: u64) -> Result<usize> {
+        if !self.is_host.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let (expired, expired_unstarted) = {
             let mut room = self.room.write().await;
             let expired = room.expire_due_disconnects(now_ms);
@@ -3495,6 +3749,11 @@ impl AppState {
             (expired, expired_unstarted)
         };
         for session_id in &expired {
+            self.commentator_subscribers
+                .write()
+                .await
+                .remove(session_id);
+            self.commentator_statuses.write().await.remove(session_id);
             self.network
                 .disconnect_peer(session_id, "Reconnect grace period expired", false)
                 .await;

@@ -239,6 +239,7 @@
           ]
         },
         "invalidReason": { "maxLength": 512, "type": "string" },
+        "lastSequence": { "minimum": 0, "type": "integer" },
         "commentatorAccess": { "default": false, "type": "boolean" }
       }
     },
@@ -473,6 +474,7 @@
                 ]
               },
               "invalidReason": { "maxLength": 512, "type": "string" },
+              "lastSequence": { "minimum": 0, "type": "integer" },
               "commentatorAccess": { "default": false, "type": "boolean" }
             }
           }
@@ -557,6 +559,48 @@
         }
       }
     },
+    "RunStarted": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": ["lobbyId", "runId", "maxHits"],
+      "properties": {
+        "lobbyId": { "minLength": 1, "type": "string" },
+        "runId": { "minLength": 1, "maxLength": 128, "type": "string" },
+        "maxHits": { "minimum": 1, "type": "integer" },
+        "chartHash": { "pattern": "^[a-f0-9]{64}$", "type": "string" },
+        "variant": { "maxLength": 128, "type": "string" }
+      }
+    },
+    "RunInvalid": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": ["lobbyId", "runId", "reason", "dnf"],
+      "properties": {
+        "lobbyId": { "minLength": 1, "type": "string" },
+        "runId": { "minLength": 1, "maxLength": 128, "type": "string" },
+        "reason": { "minLength": 1, "maxLength": 512, "type": "string" },
+        "dnf": { "type": "boolean" }
+      }
+    },
+    "RunFinished": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": ["lobbyId", "runId"],
+      "properties": {
+        "lobbyId": { "minLength": 1, "type": "string" },
+        "runId": { "minLength": 1, "maxLength": 128, "type": "string" },
+        "quit": { "type": "boolean" }
+      }
+    },
+    "ValidityChecksCommand": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": ["requestId", "enabled"],
+      "properties": {
+        "requestId": { "minLength": 1, "maxLength": 80, "type": "string" },
+        "enabled": { "type": "boolean" }
+      }
+    },
     "ClientHello": {
       "type": "object",
       "required": [
@@ -594,6 +638,23 @@
             "properties": { "id": { "type": "string" }, "hash": { "type": "string" } }
           }
         }
+      }
+    },
+    "AudioIsolationState": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": ["status", "muted"],
+      "properties": {
+        "status": {
+          "anyOf": [
+            { "const": "pending", "type": "string" },
+            { "const": "muted", "type": "string" },
+            { "const": "disabled", "type": "string" },
+            { "const": "warning", "type": "string" }
+          ]
+        },
+        "muted": { "type": "boolean" },
+        "error": { "maxLength": 512, "type": "string" }
       }
     },
     "BroadcastPlan": {

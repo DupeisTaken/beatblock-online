@@ -2,18 +2,23 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { format, resolveConfig } from 'prettier';
 import {
+  AudioIsolationStateSchema,
+  BroadcastPlanSchema,
   ChartFingerprintSchema,
   ChartTransferOfferSchema,
   ClientHelloSchema,
-  BroadcastPlanSchema,
   CommentatorMirrorStatusSchema,
   EnvelopeSchema,
   LobbySnapshotSchema,
   PlayerSnapshotSchema,
-  RulesSchema,
   RoomModifiersSchema,
+  RulesSchema,
+  RunFinishedSchema,
+  RunInvalidSchema,
   RunScoreDeltaSchema,
+  RunStartedSchema,
   ScoreTotalsSchema,
+  ValidityChecksCommandSchema,
 } from '../protocol/dist/index.js';
 
 const root = resolve(import.meta.dirname, '..');
@@ -32,7 +37,12 @@ const schema = {
     PlayerSnapshot: PlayerSnapshotSchema,
     LobbySnapshot: LobbySnapshotSchema,
     RunScoreDelta: RunScoreDeltaSchema,
+    RunStarted: RunStartedSchema,
+    RunInvalid: RunInvalidSchema,
+    RunFinished: RunFinishedSchema,
+    ValidityChecksCommand: ValidityChecksCommandSchema,
     ClientHello: ClientHelloSchema,
+    AudioIsolationState: AudioIsolationStateSchema,
     BroadcastPlan: BroadcastPlanSchema,
     CommentatorMirrorStatus: CommentatorMirrorStatusSchema,
     ChartTransferOffer: ChartTransferOfferSchema,
