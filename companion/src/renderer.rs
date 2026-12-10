@@ -1622,6 +1622,7 @@ impl RendererManager {
             let offset = FRAME_SLOT_SEQUENCE_OFFSET + index * size_of::<u64>();
             map[offset..offset + size_of::<u64>()].copy_from_slice(&0u64.to_le_bytes());
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         map[..8].copy_from_slice(b"BBTFRAME");
         map[8..12].copy_from_slice(&FRAME_VERSION.to_le_bytes());
         map[12..16].copy_from_slice(&slot.width.to_le_bytes());

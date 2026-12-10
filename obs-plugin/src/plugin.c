@@ -196,6 +196,7 @@ struct bbt_audio {
     char target[16];
     int64_t applied_sync_ms;
     enum bbt_audio_status status;
+    bool audio_active;
     uint64_t connect_started_ns;
     uint64_t hook_started_ns;
     uint64_t next_health_poll_ns;
@@ -234,6 +235,8 @@ static void audio_frames_received(void *data, obs_source_t *source,
     struct obs_audio_info info;
     size_t channels = obs_get_audio_info(&info)
         ? get_audio_channels(info.speakers) : 2;
+    if (channels > MAX_AV_PLANES)
+        channels = MAX_AV_PLANES;
     bool nonzero = false;
     for (size_t channel = 0; channel < channels && !nonzero; channel++) {
         const float *samples = (const float *)audio->data[channel];
@@ -261,76 +264,119 @@ static bool reroute_audio_source(obs_source_t *audio_source, obs_source_t *targe
     return routed;
 }
 
-// Caller must hold ctx->lock.
-static void destroy_audio_capture(struct bbt_audio *ctx)
+// Always called without holding ctx->lock to avoid ABBA lock inversion with
+// libobs internal source/audio locks.
+static void teardown_audio_capture(struct bbt_audio *ctx, obs_source_t *capture)
 {
     obs_source_set_audio_active(ctx->source, false);
-    if (!ctx->capture)
+    if (!capture)
         return;
-    obs_source_remove_audio_capture_callback(ctx->capture,
+    obs_source_remove_audio_capture_callback(capture,
         audio_frames_received, ctx);
-    obs_source_set_sync_offset(ctx->capture, 0);
-    reroute_audio_source(ctx->capture, NULL);
-    obs_source_remove_active_child(ctx->source, ctx->capture);
-    obs_source_release(ctx->capture);
+    obs_source_set_sync_offset(capture, 0);
+    reroute_audio_source(capture, NULL);
+    obs_source_remove_active_child(ctx->source, capture);
+    obs_source_release(capture);
+}
+
+static void destroy_audio_capture(struct bbt_audio *ctx)
+{
+    EnterCriticalSection(&ctx->lock);
+    obs_source_t *capture = ctx->capture;
     ctx->capture = NULL;
+    ctx->audio_active = false;
+    LeaveCriticalSection(&ctx->lock);
+    teardown_audio_capture(ctx, capture);
 }
 
 static void update_audio_capture(struct bbt_audio *ctx, obs_data_t *settings)
 {
-    EnterCriticalSection(&ctx->lock);
     const char *requested = normalize_audio_target(
         obs_data_get_string(settings, "target"));
-    snprintf(ctx->target, sizeof(ctx->target), "%s", requested);
+    int64_t sync_ms = clamp_audio_sync_ms(obs_data_get_int(settings, "audio_sync_ms"));
+
+    EnterCriticalSection(&ctx->lock);
+    bool target_changed = strcmp(ctx->target, requested) != 0;
+    obs_source_t *existing = ctx->capture ? obs_source_get_ref(ctx->capture) : NULL;
+    if (existing && !target_changed) {
+        bool sync_changed = sync_ms != ctx->applied_sync_ms;
+        if (sync_changed)
+            ctx->applied_sync_ms = sync_ms;
+        LeaveCriticalSection(&ctx->lock);
+        obs_source_set_sync_offset(existing, 0);
+        if (sync_changed)
+            obs_source_set_sync_offset(ctx->source, sync_ms * 1000000LL);
+        obs_source_release(existing);
+        return;
+    }
+    LeaveCriticalSection(&ctx->lock);
+
     char window[128];
-    build_audio_window(ctx->target, window, sizeof(window));
+    build_audio_window(requested, window, sizeof(window));
     obs_data_t *audio_settings = obs_data_create();
     obs_data_set_string(audio_settings, "window", window);
     obs_data_set_int(audio_settings, "priority", OBS_WINDOW_PRIORITY_TITLE);
 
-    if (!ctx->capture) {
+    obs_source_t *capture = existing;
+    bool created_capture = false;
+    if (!capture) {
         char name[256];
         snprintf(name, sizeof(name), "%s (private process capture)",
             obs_source_get_name(ctx->source));
-        ctx->capture = obs_source_create_private(PROCESS_AUDIO_SOURCE_ID,
+        capture = obs_source_create_private(PROCESS_AUDIO_SOURCE_ID,
             name, audio_settings);
-        if (!ctx->capture) {
+        if (!capture) {
             blog(LOG_WARNING,
                 "[Beatblock Online] OBS Application Audio Capture is unavailable; "
                 "this Beatblock Online Audio source is silent");
             obs_data_release(audio_settings);
+            EnterCriticalSection(&ctx->lock);
+            snprintf(ctx->target, sizeof(ctx->target), "%s", requested);
             ctx->status = BBT_AUDIO_UNAVAILABLE;
-            obs_source_set_audio_active(ctx->source, false);
+            ctx->audio_active = false;
             LeaveCriticalSection(&ctx->lock);
+            obs_source_set_audio_active(ctx->source, false);
             return;
         }
-        obs_source_add_audio_capture_callback(ctx->capture,
+        obs_source_add_audio_capture_callback(capture,
             audio_frames_received, ctx);
-        if (!obs_source_add_active_child(ctx->source, ctx->capture) ||
-            !reroute_audio_source(ctx->capture, ctx->source)) {
+        if (!obs_source_add_active_child(ctx->source, capture) ||
+            !reroute_audio_source(capture, ctx->source)) {
             blog(LOG_WARNING,
                 "[Beatblock Online] OBS Application Audio Capture could not be "
                 "attached to this Beatblock Online Audio source");
-            destroy_audio_capture(ctx);
+            teardown_audio_capture(ctx, capture);
             obs_data_release(audio_settings);
+            EnterCriticalSection(&ctx->lock);
+            snprintf(ctx->target, sizeof(ctx->target), "%s", requested);
             ctx->status = BBT_AUDIO_UNAVAILABLE;
+            ctx->audio_active = false;
             LeaveCriticalSection(&ctx->lock);
             return;
         }
+        created_capture = true;
     } else {
-        obs_source_update(ctx->capture, audio_settings);
+        obs_source_update(capture, audio_settings);
     }
     obs_data_release(audio_settings);
 
-    int64_t sync_ms = clamp_audio_sync_ms(obs_data_get_int(settings, "audio_sync_ms"));
-    obs_source_set_sync_offset(ctx->capture, 0);
-    if (sync_ms != ctx->applied_sync_ms) {
-        obs_source_set_sync_offset(ctx->source, sync_ms * 1000000LL);
-        ctx->applied_sync_ms = sync_ms;
-    }
+    obs_source_set_sync_offset(capture, 0);
     obs_source_set_audio_active(ctx->source, false);
+
+    obs_source_t *replaced = NULL;
+    uint64_t now = os_gettime_ns();
+    EnterCriticalSection(&ctx->lock);
+    if (created_capture) {
+        replaced = ctx->capture;
+        ctx->capture = capture;
+    }
+    snprintf(ctx->target, sizeof(ctx->target), "%s", requested);
+    bool apply_sync = sync_ms != ctx->applied_sync_ms;
+    if (apply_sync)
+        ctx->applied_sync_ms = sync_ms;
     ctx->status = BBT_AUDIO_CONNECTING;
-    ctx->connect_started_ns = os_gettime_ns();
+    ctx->audio_active = false;
+    ctx->connect_started_ns = now;
     ctx->hook_started_ns = 0;
     ctx->next_health_poll_ns = 0;
     ctx->was_hooked = false;
@@ -338,6 +384,13 @@ static void update_audio_capture(struct bbt_audio *ctx, obs_data_t *settings)
     InterlockedExchange64(&ctx->last_nonzero_ns, 0);
     InterlockedExchange64(&ctx->delivered_frames, 0);
     LeaveCriticalSection(&ctx->lock);
+
+    if (apply_sync)
+        obs_source_set_sync_offset(ctx->source, sync_ms * 1000000LL);
+    if (replaced)
+        teardown_audio_capture(ctx, replaced);
+    if (existing)
+        obs_source_release(existing);
 }
 
 static void close_frame_mapping(struct bbt_video *ctx)
@@ -689,65 +742,89 @@ static void audio_enum_active_sources(void *data,
 {
     struct bbt_audio *ctx = data;
     EnterCriticalSection(&ctx->lock);
-    if (ctx->capture)
-        enum_callback(ctx->source, ctx->capture, param);
+    obs_source_t *capture = ctx->capture ? obs_source_get_ref(ctx->capture) : NULL;
     LeaveCriticalSection(&ctx->lock);
+    if (capture) {
+        enum_callback(ctx->source, capture, param);
+        obs_source_release(capture);
+    }
 }
 
 static void audio_tick(void *data, float seconds)
 {
     UNUSED_PARAMETER(seconds);
     struct bbt_audio *ctx = data;
-    EnterCriticalSection(&ctx->lock);
-    if (!ctx->capture || ctx->status == BBT_AUDIO_UNAVAILABLE) {
-        LeaveCriticalSection(&ctx->lock);
-        return;
-    }
     uint64_t now = os_gettime_ns();
-    if (now < ctx->next_health_poll_ns) {
+
+    EnterCriticalSection(&ctx->lock);
+    if (!ctx->capture || ctx->status == BBT_AUDIO_UNAVAILABLE ||
+        now < ctx->next_health_poll_ns) {
         LeaveCriticalSection(&ctx->lock);
         return;
     }
     ctx->next_health_poll_ns = now + AUDIO_HEALTH_POLL_NS;
+    obs_source_t *capture = obs_source_get_ref(ctx->capture);
+    LeaveCriticalSection(&ctx->lock);
+    if (!capture)
+        return;
 
     // This parent only observes the private child's hook and PCM health. OBS
     // 32.1.2 owns missing-window recovery in WASAPISource::ReconnectThread on
     // its native three-second interval; updating the child here would restart
     // that timer before it can mature when a renderer launches late.
     calldata_t status = {0};
-    bool queried = proc_handler_call(obs_source_get_proc_handler(ctx->capture),
+    bool queried = proc_handler_call(obs_source_get_proc_handler(capture),
         "get_hooked", &status);
     bool hooked = queried && calldata_bool(&status, "hooked");
     calldata_free(&status);
-    if (hooked && !ctx->was_hooked)
-        ctx->hook_started_ns = now;
-    if (!hooked && ctx->was_hooked) {
-        // Treat a later disconnect as a new connection window and discard the
-        // prior process's delivery timestamps. Otherwise stale PCM can make a
-        // replacement renderer look healthy before it produces any frames.
-        ctx->connect_started_ns = now;
-        ctx->hook_started_ns = 0;
-        InterlockedExchange64(&ctx->last_frame_ns, 0);
-        InterlockedExchange64(&ctx->last_nonzero_ns, 0);
-    }
-    ctx->was_hooked = hooked;
 
-    uint64_t last_frame = (uint64_t)InterlockedCompareExchange64(
-        &ctx->last_frame_ns, 0, 0);
-    uint64_t last_nonzero = (uint64_t)InterlockedCompareExchange64(
-        &ctx->last_nonzero_ns, 0, 0);
-    enum bbt_audio_status next = classify_audio_status(true, hooked, now,
-        ctx->connect_started_ns, ctx->hook_started_ns, last_frame,
-        last_nonzero);
-    if (next != ctx->status) {
+    bool status_changed = false;
+    bool active_changed = false;
+    bool next_active = false;
+    enum bbt_audio_status next = BBT_AUDIO_CONNECTING;
+
+    EnterCriticalSection(&ctx->lock);
+    if (ctx->capture == capture && ctx->status != BBT_AUDIO_UNAVAILABLE) {
+        if (hooked && !ctx->was_hooked)
+            ctx->hook_started_ns = now;
+        if (!hooked && ctx->was_hooked) {
+            // Treat a later disconnect as a new connection window and discard the
+            // prior process's delivery timestamps. Otherwise stale PCM can make a
+            // replacement renderer look healthy before it produces any frames.
+            ctx->connect_started_ns = now;
+            ctx->hook_started_ns = 0;
+            InterlockedExchange64(&ctx->last_frame_ns, 0);
+            InterlockedExchange64(&ctx->last_nonzero_ns, 0);
+        }
+        ctx->was_hooked = hooked;
+
+        uint64_t last_frame = (uint64_t)InterlockedCompareExchange64(
+            &ctx->last_frame_ns, 0, 0);
+        uint64_t last_nonzero = (uint64_t)InterlockedCompareExchange64(
+            &ctx->last_nonzero_ns, 0, 0);
+        next = classify_audio_status(true, hooked, now,
+            ctx->connect_started_ns, ctx->hook_started_ns, last_frame,
+            last_nonzero);
+        if (next != ctx->status) {
+            ctx->status = next;
+            status_changed = true;
+        }
+        next_active = next == BBT_AUDIO_DELIVERING || next == BBT_AUDIO_SILENT;
+        if (next_active != ctx->audio_active) {
+            ctx->audio_active = next_active;
+            active_changed = true;
+        }
+    }
+    LeaveCriticalSection(&ctx->lock);
+
+    if (status_changed) {
         blog(next == BBT_AUDIO_DELIVERING ? LOG_INFO : LOG_WARNING,
             "[Beatblock Online] %s: %s",
             obs_source_get_name(ctx->source), audio_status_name(next));
-        ctx->status = next;
     }
-    obs_source_set_audio_active(ctx->source,
-        next == BBT_AUDIO_DELIVERING || next == BBT_AUDIO_SILENT);
-    LeaveCriticalSection(&ctx->lock);
+    if (active_changed)
+        obs_source_set_audio_active(ctx->source, next_active);
+    obs_source_release(capture);
 }
 
 static void *audio_create(obs_data_t *settings, obs_source_t *source)
@@ -768,9 +845,7 @@ static void audio_destroy(void *data)
 {
     struct bbt_audio *ctx = data;
     obs_remove_tick_callback(audio_tick, ctx);
-    EnterCriticalSection(&ctx->lock);
     destroy_audio_capture(ctx);
-    LeaveCriticalSection(&ctx->lock);
     DeleteCriticalSection(&ctx->lock);
     bfree(ctx);
 }

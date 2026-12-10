@@ -426,27 +426,30 @@ for (const audioContract of [
   '#define PROCESS_AUDIO_SOURCE_ID "wasapi_process_output_capture"',
   '.id = "beatblock_online_audio"',
   'obs_source_create_private(PROCESS_AUDIO_SOURCE_ID',
-  'obs_source_add_active_child(ctx->source, ctx->capture)',
+  'obs_source_add_active_child(ctx->source, capture)',
   '.enum_active_sources = audio_enum_active_sources',
-  'enum_callback(ctx->source, ctx->capture, param)',
+  'enum_callback(ctx->source, capture, param)',
   '"reroute_audio"',
-  'obs_source_add_audio_capture_callback(ctx->capture',
-  'obs_source_remove_audio_capture_callback(ctx->capture',
+  'obs_source_add_audio_capture_callback(capture',
+  'obs_source_remove_audio_capture_callback(capture',
   'audio_frames_received, ctx',
+  'channels > MAX_AV_PLANES',
   'classify_audio_status(true, hooked',
   'next == BBT_AUDIO_DELIVERING || next == BBT_AUDIO_SILENT',
   '"get_hooked"',
   'calldata_bool(&status, "hooked")',
-  'obs_source_remove_active_child(ctx->source, ctx->capture)',
+  'obs_source_remove_active_child(ctx->source, capture)',
   'OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE',
-  'build_audio_window(ctx->target, window, sizeof(window))',
+  'build_audio_window(requested, window, sizeof(window))',
   'obs_data_set_int(audio_settings, "priority", OBS_WINDOW_PRIORITY_TITLE)',
-  'obs_source_set_sync_offset(ctx->capture, 0)',
+  'obs_source_set_sync_offset(capture, 0)',
   'obs_source_set_sync_offset(ctx->source, sync_ms * 1000000LL)',
   'obs_data_set_default_int(settings, "audio_sync_ms", DEFAULT_AUDIO_SYNC_MS)',
   'CRITICAL_SECTION lock;',
   'InitializeCriticalSection(&ctx->lock);',
   'DeleteCriticalSection(&ctx->lock);',
+  'obs_source_get_ref(ctx->capture)',
+  'bool target_changed = strcmp(ctx->target, requested) != 0;',
   'apply_pending_video_slot(ctx);',
 ]) {
   if (!obsPlugin.includes(audioContract))
@@ -474,6 +477,16 @@ if (
   obsPlugin.includes('next_retry_ns')
 )
   throw new Error('OBS audio health polling can starve the native WASAPI reconnect worker');
+const audioEnum = obsPlugin.slice(
+  obsPlugin.indexOf('static void audio_enum_active_sources'),
+  obsPlugin.indexOf('static void audio_tick'),
+);
+if (audioEnum.indexOf('LeaveCriticalSection(&ctx->lock);') > audioEnum.indexOf('enum_callback('))
+  throw new Error('OBS audio_enum_active_sources invokes enum_callback while holding ctx->lock');
+if (
+  audioTick.indexOf('LeaveCriticalSection(&ctx->lock);') > audioTick.indexOf('proc_handler_call(')
+)
+  throw new Error('OBS audio_tick invokes proc_handler_call while holding ctx->lock');
 for (const nativeRetryContract of [
   'WASAPISource::ReconnectThread',
   'native three-second interval',
@@ -488,7 +501,7 @@ if (obsPlugin.includes('.video_tick = audio_tick'))
 // The callback owns ctx and may run on OBS's audio thread. Every child setup
 // failure must use the same teardown path that unregisters it before release.
 const audioDestroy = obsPlugin.slice(
-  obsPlugin.indexOf('static void destroy_audio_capture'),
+  obsPlugin.indexOf('static void teardown_audio_capture'),
   obsPlugin.indexOf('static void update_audio_capture(struct'),
 );
 const audioSetup = obsPlugin.slice(
@@ -497,8 +510,8 @@ const audioSetup = obsPlugin.slice(
 );
 if (
   !audioDestroy.includes('obs_source_remove_audio_capture_callback') ||
-  !audioSetup.includes('obs_source_add_active_child(ctx->source, ctx->capture)') ||
-  !audioSetup.includes('destroy_audio_capture(ctx);')
+  !audioSetup.includes('obs_source_add_active_child(ctx->source, capture)') ||
+  !audioSetup.includes('teardown_audio_capture(ctx, capture);')
 )
   throw new Error('OBS audio child setup failure can retain its PCM callback');
 const videoUpdateBody = obsPlugin.slice(
@@ -517,7 +530,11 @@ if (obsPlugin.includes('DEFAULT_AUDIO_WINDOW') || obsPlugin.includes('"audio_win
   throw new Error('OBS audio routing still permits a host/global window target');
 if (obsPlugin.includes('obs_data_get_int(settings, "audio_delay_ms")'))
   throw new Error('OBS audio routing still reads the obsolete host-audio delay setting');
-if (obsPlugin.includes('obs_source_set_sync_offset(ctx->capture, sync_ms * 1000000LL)'))
+if (
+  obsPlugin.includes('obs_source_set_sync_offset(ctx->capture, sync_ms * 1000000LL)') ||
+  obsPlugin.includes('obs_source_set_sync_offset(capture, sync_ms * 1000000LL)') ||
+  obsPlugin.includes('obs_source_set_sync_offset(existing, sync_ms * 1000000LL)')
+)
   throw new Error(
     'OBS fine sync applies sync offset to the rerouted capture child instead of ctx->source',
   );
