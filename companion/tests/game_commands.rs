@@ -1014,3 +1014,47 @@ async fn failed_lock_chart_does_not_corrupt_selected_chart_paths() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn host_request_rejects_out_of_range_ports_instead_of_truncating() {
+    let root = temporary("invalid-port");
+    let app = AppState::new(
+        root.clone(),
+        "test-token".into(),
+        CompanionConfig::default(),
+    )
+    .unwrap()
+    .0;
+
+    for (index, bad_port) in [json!(70_000), json!(0), json!(-1), json!("32145")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut events = app.events.subscribe();
+        let request_id = format!("bad-port-{index}");
+        let command = Envelope::new(
+            "room.host_request",
+            index as u64 + 1,
+            json!({
+                "requestId": request_id,
+                "name": "Bad Port Room",
+                "password": "correct horse",
+                "port": bad_port
+            }),
+        );
+        game_commands::handle(&app, &command).await.unwrap();
+        let error = loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == "control.error" && event.payload["requestId"] == request_id {
+                break event;
+            }
+        };
+        assert!(
+            error.payload["message"].as_str().unwrap().contains("port"),
+            "expected port validation error for {bad_port}, got: {:?}",
+            error.payload
+        );
+        assert_eq!(app.connection_status.read().await.as_str(), "offline");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

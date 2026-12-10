@@ -186,9 +186,10 @@ async fn get_history(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorized(&state, bearer_token(&headers))?;
-    state
-        .storage
-        .history()
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.history())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map(|history| Json(json!(history)))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -254,7 +255,11 @@ async fn chart_hash(
     Json(request): Json<ChartHashRequest>,
 ) -> Result<Json<crate::chart_hash::ChartHash>, StatusCode> {
     authorized(&state, bearer_token(&headers))?;
-    canonical_chart_hash_cached(request.path, state.chart_hash_index_dir())
+    let path = request.path;
+    let hash_index = state.chart_hash_index_dir();
+    tokio::task::spawn_blocking(move || canonical_chart_hash_cached(path, hash_index))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map(Json)
         .map_err(|error| {
             tracing::warn!(%error, "chart hashing failed");
@@ -442,15 +447,34 @@ async fn events(
     Ok(websocket.on_upgrade(move |socket| stream_events(socket, state)))
 }
 
+fn should_forward_ws_event(event: &crate::model::Envelope) -> bool {
+    // Internal 60 Hz motion samples are consumed by the renderer and relayed
+    // over QUIC datagrams; streaming them to localhost WebSocket observers
+    // floods the broadcast ring and causes avoidable lag skips.
+    event.kind != "render.sample"
+}
+
 async fn stream_events(mut socket: WebSocket, state: AppState) {
     let mut events = state.events.subscribe();
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
-                    if socket.send(Message::Text(serde_json::to_string(&event).unwrap_or_default().into())).await.is_err() { break; }
+                    if !should_forward_ws_event(&event) {
+                        continue;
+                    }
+                    let Ok(text) = serde_json::to_string(&event) else {
+                        continue;
+                    };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
                 }
-                Err(_) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "localhost WebSocket event stream lagged; continuing");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -472,22 +496,7 @@ fn result_response(result: anyhow::Result<()>) -> Response {
 }
 
 async fn resolve_address(value: &str) -> anyhow::Result<SocketAddr> {
-    let stripped = value
-        .trim()
-        .strip_prefix("bbt://")
-        .unwrap_or(value.trim())
-        .split('?')
-        .next()
-        .unwrap_or(value.trim());
-    let with_port = if stripped.rsplit_once(':').is_some() {
-        stripped.to_owned()
-    } else {
-        format!("{stripped}:{DEFAULT_HOST_PORT}")
-    };
-    tokio::net::lookup_host(with_port)
-        .await?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("host address did not resolve"))
+    crate::network::resolve_ipv4_address(value).await
 }
 
 fn public_display_address(bound: SocketAddr) -> String {
@@ -558,5 +567,117 @@ mod tests {
             join_uri(address),
             format!("bbt://127.0.0.1:32145?v={}", crate::model::PROTOCOL_VERSION)
         );
+    }
+
+    #[tokio::test]
+    async fn http_resolve_address_prefers_ipv4_for_localhost() {
+        let resolved = resolve_address("localhost:32145").await.unwrap();
+        assert_eq!(resolved, "127.0.0.1:32145".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn ws_event_stream_filters_internal_render_samples_and_keeps_public_events() {
+        assert!(!should_forward_ws_event(&crate::model::Envelope::new(
+            "render.sample",
+            1,
+            json!({})
+        )));
+        assert!(should_forward_ws_event(&crate::model::Envelope::new(
+            "room.snapshot",
+            2,
+            json!({})
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_events_endpoint_survives_broadcast_lag_without_disconnecting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("bbt-http-ws-lag-{}", rand::random::<u64>()));
+        let (state, _) = AppState::new(
+            root.clone(),
+            "ws-test-token".into(),
+            CompanionConfig::default(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(server_state)).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /v1/events HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Authorization: Bearer ws-test-token\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            response.push(byte[0]);
+        }
+        let header_text = String::from_utf8_lossy(&response);
+        assert!(
+            header_text.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {header_text}"
+        );
+
+        // Give the upgraded handler a moment to subscribe, then overflow the
+        // 2048-slot broadcast channel with render.sample events to force Lagged.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        for seq in 0..3_000_u64 {
+            let _ = state
+                .events
+                .send(crate::model::Envelope::new("render.sample", seq, json!({})));
+        }
+        // Send a post-lag public event; the WebSocket must still be open to deliver it.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = state.events.send(crate::model::Envelope::new(
+            "room.snapshot",
+            9_999,
+            json!({"marker":"post-lag-ok"}),
+        ));
+
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut header = [0u8; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            let opcode = header[0] & 0x0f;
+            assert_eq!(opcode, 1, "expected text WebSocket frame");
+            let len_code = (header[1] & 0x7f) as usize;
+            let payload_len = match len_code {
+                0..=125 => len_code,
+                126 => {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).await.unwrap();
+                    u16::from_be_bytes(ext) as usize
+                }
+                _ => {
+                    let mut ext = [0u8; 8];
+                    stream.read_exact(&mut ext).await.unwrap();
+                    u64::from_be_bytes(ext) as usize
+                }
+            };
+            let mut body = vec![0u8; payload_len];
+            stream.read_exact(&mut body).await.unwrap();
+            String::from_utf8(body).unwrap()
+        })
+        .await
+        .expect("WebSocket must remain connected after broadcast lag");
+        assert!(
+            payload.contains("post-lag-ok"),
+            "unexpected payload: {payload}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

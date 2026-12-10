@@ -55,11 +55,7 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
                 .unwrap_or("Beatblock room")
                 .to_owned();
             let password = required(&message.payload, "password")?.to_owned();
-            let port = message
-                .payload
-                .get("port")
-                .and_then(Value::as_u64)
-                .unwrap_or(crate::model::DEFAULT_HOST_PORT as u64) as u16;
+            let port = parse_host_port(message.payload.get("port"))?;
             let admission = message
                 .payload
                 .get("hostApproval")
@@ -114,7 +110,7 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
                 "Binding UDP and preparing the room",
             )
             .await;
-            let hosted = tokio::time::timeout(
+            let hosted = match tokio::time::timeout(
                 Duration::from_secs(12),
                 state.host_room(HostRoomOptions {
                     room_name: name,
@@ -132,14 +128,29 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
                 }),
             )
             .await
-            .context("room setup timed out while binding or mapping the host port")?
-            .map(|_| ());
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                Err(_) => {
+                    state
+                        .cleanup_failed_connection("Room setup timed out")
+                        .await;
+                    anyhow::bail!("room setup timed out while binding or mapping the host port");
+                }
+            };
             if hosted.is_ok() {
-                let mut room = state.room.write().await;
-                room.snapshot.allow_chart_transfers = allow_chart_transfers;
-                room.set_auto_request_chart_transfers(auto_request_chart_transfers)?;
-                drop(room);
-                state.publish_room().await?;
+                let finish = async {
+                    let mut room = state.room.write().await;
+                    room.snapshot.allow_chart_transfers = allow_chart_transfers;
+                    room.set_auto_request_chart_transfers(auto_request_chart_transfers)?;
+                    drop(room);
+                    state.publish_room().await
+                }
+                .await;
+                if let Err(error) = finish {
+                    state.cleanup_failed_connection("Room setup failed").await;
+                    return Err(error);
+                }
             }
             hosted
         }
@@ -176,13 +187,21 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
                 "Connecting and authenticating",
             )
             .await;
-            tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_secs(12),
                 state.join_room(address, password, &display_name, role),
             )
             .await
-            .context("room connection timed out")?
-            .map(|_| ())
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                Err(_) => {
+                    state
+                        .cleanup_failed_connection("Room connection timed out")
+                        .await;
+                    anyhow::bail!("room connection timed out");
+                }
+            }
         }
         "room.ready_request" | "lobby.ready_request" => {
             let ready = message
@@ -323,9 +342,11 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
         }
         "history.list" => publish_snapshots(state).await,
         "history.delete" => {
-            state
-                .storage
-                .delete_history(required(&message.payload, "roomId")?)?;
+            let room_id = required(&message.payload, "roomId")?.to_owned();
+            let storage = state.storage.clone();
+            tokio::task::spawn_blocking(move || storage.delete_history(&room_id))
+                .await
+                .context("history delete worker stopped")??;
             publish_snapshots(state).await
         }
         "history.prune" => {
@@ -335,10 +356,15 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
                 .and_then(Value::as_u64)
                 .unwrap_or(30)
                 .clamp(1, 365);
-            state
-                .storage
-                .prune_raw_events(crate::room::unix_ms().saturating_sub(days * 86_400_000))?;
-            state.journals.prune_days(days);
+            let cutoff = crate::room::unix_ms().saturating_sub(days * 86_400_000);
+            let storage = state.storage.clone();
+            tokio::task::spawn_blocking(move || storage.prune_raw_events(cutoff))
+                .await
+                .context("history prune worker stopped")??;
+            let journals = state.journals.clone();
+            tokio::task::spawn_blocking(move || journals.prune_days(days))
+                .await
+                .context("journal prune worker stopped")?;
             publish_snapshots(state).await
         }
         "settings.update" => update_settings(state, &message.payload).await,
@@ -351,10 +377,12 @@ async fn execute(state: &AppState, message: &Envelope) -> Result<()> {
                 .chart
                 .as_ref()
                 .map(|chart| chart.hash.clone());
-            crate::transfer::clear_cache(
-                &state.data_dir.join("chart-cache"),
-                active_hash.as_deref(),
-            )?;
+            let cache_dir = state.data_dir.join("chart-cache");
+            tokio::task::spawn_blocking(move || {
+                crate::transfer::clear_cache(&cache_dir, active_hash.as_deref())
+            })
+            .await
+            .context("chart cache cleanup worker stopped")??;
             publish_snapshots(state).await
         }
         "chart.transfer_request" => {
@@ -641,7 +669,12 @@ async fn official_chart(state: &AppState, message: &Envelope) -> Result<()> {
 async fn chart(state: &AppState, message: &Envelope) -> Result<()> {
     let path = required(&message.payload, "path")?;
     let package_path = PathBuf::from(path);
-    let result = canonical_chart_hash_cached(&package_path, state.chart_hash_index_dir())?;
+    let hash_path = package_path.clone();
+    let hash_index = state.chart_hash_index_dir();
+    let result =
+        tokio::task::spawn_blocking(move || canonical_chart_hash_cached(&hash_path, hash_index))
+            .await
+            .context("chart hashing worker stopped")??;
     let selecting = message.kind.ends_with("chart_select_request");
     let variant = message
         .payload
@@ -783,23 +816,24 @@ async fn publish(state: &AppState, kind: &str, payload: Value) {
     let _ = state.events.send(Envelope::new(kind, 0, payload));
 }
 
+fn parse_host_port(value: Option<&Value>) -> Result<u16> {
+    match value {
+        None | Some(Value::Null) => Ok(crate::model::DEFAULT_HOST_PORT),
+        Some(value) => {
+            let raw = value
+                .as_u64()
+                .context("host port must be a valid integer between 1 and 65535")?;
+            let port = u16::try_from(raw)
+                .ok()
+                .filter(|port| *port > 0)
+                .context("host port must be between 1 and 65535")?;
+            Ok(port)
+        }
+    }
+}
+
 async fn resolve_address(value: &str) -> Result<std::net::SocketAddr> {
-    let stripped = value
-        .trim()
-        .strip_prefix("bbt://")
-        .unwrap_or(value.trim())
-        .split('?')
-        .next()
-        .unwrap_or(value.trim());
-    let with_port = if stripped.rsplit_once(':').is_some() {
-        stripped.to_owned()
-    } else {
-        format!("{}:{}", stripped, crate::model::DEFAULT_HOST_PORT)
-    };
-    tokio::net::lookup_host(with_port)
-        .await?
-        .next()
-        .context("host address did not resolve")
+    crate::network::resolve_ipv4_address(value).await
 }
 
 fn required<'a>(payload: &'a Value, field: &str) -> Result<&'a str> {

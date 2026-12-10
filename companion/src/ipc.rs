@@ -2,14 +2,20 @@ use crate::{app_state::AppState, model::Envelope};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{broadcast::error::RecvError, Semaphore},
     time::{sleep, Duration},
 };
 
 const MAX_IPC_FRAME: usize = 1_048_576;
 const MAX_IPC_CLIENTS: usize = 16;
+const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const NAMED_PIPE_PATH: &str = r"\\.\pipe\beatblock-online-v3";
 
 struct ControlGuard(Option<AppState>);
 
@@ -50,30 +56,94 @@ pub async fn run_tcp(state: AppState) -> Result<()> {
 }
 
 async fn handle_tcp(stream: TcpStream, state: AppState) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
+    handle_ipc_connection(reader, writer, state, IPC_HANDSHAKE_TIMEOUT).await
+}
+
+async fn handle_ipc_connection<R, W>(
+    reader: R,
+    mut writer: W,
+    state: AppState,
+    handshake_timeout: Duration,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut reader = BufReader::new(reader);
-    let mut events = state.events.subscribe();
+    let mut line_buffer = Vec::with_capacity(4 * 1024);
     let mut claimed = false;
+
+    // Require client.hello + runtime ownership claim under a short timeout
+    // before subscribing to state.events so idle or unauthorized local
+    // connections can neither read room broadcasts nor exhaust client slots.
+    let handshake_line = match tokio::time::timeout(
+        handshake_timeout,
+        read_ipc_line(&mut reader, &mut line_buffer),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => {
+            let _ = write_direct_error(&mut writer, error.to_string()).await;
+            return Ok(());
+        }
+        Err(_) => {
+            let _ = write_direct_error(&mut writer, "client.hello handshake timed out".to_owned())
+                .await;
+            return Ok(());
+        }
+    };
+
+    match serde_json::from_str::<Envelope>(&handshake_line) {
+        Ok(message) => {
+            if let Err(error) = accept_client_message(&state, message, &mut claimed).await {
+                let _ = write_direct_error(&mut writer, error.to_string()).await;
+                return Ok(());
+            }
+        }
+        Err(error) => {
+            let _ = write_direct_error(&mut writer, format!("malformed protocol message: {error}"))
+                .await;
+            return Ok(());
+        }
+    }
+
+    let mut events = state.events.subscribe();
+    write_ready(&mut writer, &state).await?;
+
     loop {
         tokio::select! {
-            line = read_ipc_line(&mut reader) => match line? {
-                Some(line) => match serde_json::from_str::<Envelope>(&line) {
+            line = read_ipc_line(&mut reader, &mut line_buffer) => match line {
+                Ok(Some(line)) => match serde_json::from_str::<Envelope>(&line) {
                     Ok(message) => {
-                        let was_claimed = claimed;
                         if let Err(error) = accept_client_message(&state, message, &mut claimed).await {
-                            write_direct_error(&mut writer, error.to_string()).await?;
+                            let _ = write_direct_error(&mut writer, error.to_string()).await;
                             break;
                         }
-                        if !was_claimed && claimed { write_ready(&mut writer, &state).await?; }
-                    },
+                    }
                     Err(error) => {
-                        write_direct_error(&mut writer, format!("malformed protocol message: {error}")).await?;
+                        let _ = write_direct_error(&mut writer, format!("malformed protocol message: {error}")).await;
                         break;
                     }
                 },
-                None => break
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = write_direct_error(&mut writer, error.to_string()).await;
+                    break;
+                }
             },
-            event = events.recv() => if let Ok(event) = event { if let Some(event) = for_game(event) { writer.write_all(serde_json::to_string(&event)?.as_bytes()).await?; writer.write_all(b"\n").await?; } }
+            event = events.recv() => match event {
+                Ok(event) => {
+                    if let Some(event) = for_game(event) {
+                        writer.write_all(serde_json::to_string(&event)?.as_bytes()).await?;
+                        writer.write_all(b"\n").await?;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
         }
     }
     Ok(())
@@ -82,53 +152,96 @@ async fn handle_tcp(stream: TcpStream, state: AppState) -> Result<()> {
 #[cfg(windows)]
 pub async fn run_named_pipe(state: AppState) -> Result<()> {
     let client_slots = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
+    let mut next_server = loop {
+        match create_owner_only_named_pipe(NAMED_PIPE_PATH, true) {
+            Ok(server) => break server,
+            Err(error) => {
+                tracing::warn!(%error, "initial named-pipe IPC listener creation failed; retrying");
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
     loop {
-        let server = match create_owner_only_named_pipe(r"\\.\pipe\beatblock-online-v3") {
+        if let Err(error) = next_server.connect().await {
+            tracing::warn!(%error, "named-pipe IPC listener connect failed; retrying");
+            sleep(Duration::from_secs(1)).await;
+            next_server = match create_owner_only_named_pipe(NAMED_PIPE_PATH, false) {
+                Ok(replacement) => replacement,
+                Err(_) => {
+                    drop(next_server);
+                    loop {
+                        match create_owner_only_named_pipe(NAMED_PIPE_PATH, true) {
+                            Ok(server) => break server,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "named-pipe IPC listener recovery failed; retrying"
+                                );
+                                sleep(Duration::from_secs(1)).await;
+                            }
+                        }
+                    }
+                }
+            };
+            continue;
+        }
+        let connected = next_server;
+        // Create the next pipe instance while this process still holds an open
+        // handle so the pipe object never disappears and cannot be squatted.
+        next_server = match create_owner_only_named_pipe(NAMED_PIPE_PATH, false) {
             Ok(server) => server,
             Err(error) => {
-                tracing::warn!(%error, "named-pipe IPC listener creation failed; retrying");
+                tracing::warn!(
+                    %error,
+                    "named-pipe IPC listener next instance creation failed; recreating"
+                );
+                let client_slot = client_slots.clone().try_acquire_owned().ok();
+                if let Some(client_slot) = client_slot {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let _client_slot = client_slot;
+                        let (reader, writer) = tokio::io::split(connected);
+                        if let Err(error) =
+                            handle_ipc_connection(reader, writer, state, IPC_HANDSHAKE_TIMEOUT)
+                                .await
+                        {
+                            tracing::warn!(%error, "named-pipe IPC client disconnected");
+                        }
+                    });
+                } else {
+                    drop(connected);
+                }
                 sleep(Duration::from_secs(1)).await;
+                next_server = loop {
+                    match create_owner_only_named_pipe(NAMED_PIPE_PATH, false)
+                        .or_else(|_| create_owner_only_named_pipe(NAMED_PIPE_PATH, true))
+                    {
+                        Ok(server) => break server,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "named-pipe IPC listener creation failed; retrying"
+                            );
+                            sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                };
                 continue;
             }
         };
-        if let Err(error) = server.connect().await {
-            tracing::warn!(%error, "named-pipe IPC listener connect failed; retrying");
-            sleep(Duration::from_secs(1)).await;
-            continue;
-        }
         let Ok(client_slot) = client_slots.clone().try_acquire_owned() else {
-            drop(server);
+            drop(connected);
             sleep(Duration::from_millis(50)).await;
             continue;
         };
         let state = state.clone();
         tokio::spawn(async move {
             let _client_slot = client_slot;
-            let (reader, mut writer) = tokio::io::split(server);
-            let mut reader = BufReader::new(reader);
-            let mut events = state.events.subscribe();
-            let mut claimed = false;
-            loop {
-                tokio::select! {
-                    line = read_ipc_line(&mut reader) => match line {
-                        Ok(Some(line)) => match serde_json::from_str::<Envelope>(&line) {
-                            Ok(message) => {
-                                let was_claimed = claimed;
-                                if let Err(error) = accept_client_message(&state, message, &mut claimed).await {
-                                    let _ = write_direct_error(&mut writer, error.to_string()).await;
-                                    break;
-                                }
-                                if !was_claimed && claimed && write_ready(&mut writer, &state).await.is_err() { break; }
-                            },
-                            Err(error) => {
-                                let _ = write_direct_error(&mut writer, format!("malformed protocol message: {error}")).await;
-                                break;
-                            }
-                        },
-                        _ => break
-                    },
-                    event = events.recv() => if let Ok(event) = event { if let Some(event) = for_game(event) { if writer.write_all(serde_json::to_string(&event).unwrap_or_default().as_bytes()).await.is_err() { break; } let _ = writer.write_all(b"\n").await; } }
-                }
+            let (reader, writer) = tokio::io::split(connected);
+            if let Err(error) =
+                handle_ipc_connection(reader, writer, state, IPC_HANDSHAKE_TIMEOUT).await
+            {
+                tracing::warn!(%error, "named-pipe IPC client disconnected");
             }
         });
     }
@@ -137,6 +250,7 @@ pub async fn run_named_pipe(state: AppState) -> Result<()> {
 #[cfg(windows)]
 fn create_owner_only_named_pipe(
     name: &str,
+    first_instance: bool,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
     use std::{ffi::c_void, ptr};
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -177,7 +291,7 @@ fn create_owner_only_named_pipe(
     };
     let result = unsafe {
         ServerOptions::new()
-            .first_pipe_instance(false)
+            .first_pipe_instance(first_instance)
             .reject_remote_clients(true)
             .create_with_security_attributes_raw(
                 name,
@@ -190,20 +304,41 @@ fn create_owner_only_named_pipe(
     result.context("create owner-only named-pipe IPC listener")
 }
 
-/// Reads one newline-delimited IPC message without allowing a malformed local
-/// client to grow the process heap indefinitely before sending a delimiter.
-async fn read_ipc_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<String>> {
-    let mut bytes = Vec::with_capacity(4 * 1024);
-    let read = reader
-        .take((MAX_IPC_FRAME + 1) as u64)
-        .read_until(b'\n', &mut bytes)
-        .await?;
-    if read == 0 {
-        return Ok(None);
+/// Reads one newline-delimited IPC message into a caller-owned accumulator so
+/// partial lines survive `tokio::select!` cancellation without corrupting the
+/// frame stream, while bounding memory before a delimiter arrives.
+async fn read_ipc_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<String>> {
+    loop {
+        if buffer.len() > MAX_IPC_FRAME {
+            buffer.clear();
+            anyhow::bail!("IPC protocol message exceeds the 1 MiB safety limit");
+        }
+        if buffer.last() == Some(&b'\n') {
+            return finish_ipc_line(buffer);
+        }
+        let remaining = (MAX_IPC_FRAME + 1).saturating_sub(buffer.len()) as u64;
+        let read = reader.take(remaining).read_until(b'\n', buffer).await?;
+        if buffer.len() > MAX_IPC_FRAME {
+            buffer.clear();
+            anyhow::bail!("IPC protocol message exceeds the 1 MiB safety limit");
+        }
+        if read == 0 {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            return finish_ipc_line(buffer);
+        }
+        if buffer.last() == Some(&b'\n') {
+            return finish_ipc_line(buffer);
+        }
     }
-    if bytes.len() > MAX_IPC_FRAME {
-        anyhow::bail!("IPC protocol message exceeds the 1 MiB safety limit");
-    }
+}
+
+fn finish_ipc_line(buffer: &mut Vec<u8>) -> Result<Option<String>> {
+    let mut bytes = std::mem::take(buffer);
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
         if bytes.last() == Some(&b'\r') {
@@ -381,16 +516,203 @@ mod tests {
         use tokio::net::windows::named_pipe::ClientOptions;
 
         let name = format!(r"\\.\pipe\bbt-ipc-acl-{}", uuid::Uuid::new_v4());
-        let _server = create_owner_only_named_pipe(&name).unwrap();
+        let _server = create_owner_only_named_pipe(&name, true).unwrap();
         let _client = ClientOptions::new().open(&name).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn first_pipe_instance_rejects_preexisting_squatted_pipe_and_allows_secondary() {
+        let name = format!(r"\\.\pipe\bbt-ipc-first-{}", uuid::Uuid::new_v4());
+        let _first = create_owner_only_named_pipe(&name, true).unwrap();
+        assert!(
+            create_owner_only_named_pipe(&name, true).is_err(),
+            "first_pipe_instance(true) must fail if another instance already created the pipe"
+        );
+        let _second = create_owner_only_named_pipe(&name, false).unwrap();
     }
 
     #[tokio::test]
     async fn ipc_reader_rejects_oversized_lines_without_unbounded_buffering() {
         let bytes = vec![b'x'; MAX_IPC_FRAME + 1];
         let mut reader = BufReader::new(bytes.as_slice());
-        let error = read_ipc_line(&mut reader).await.unwrap_err().to_string();
+        let mut buffer = Vec::new();
+        let error = read_ipc_line(&mut reader, &mut buffer)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("1 MiB"));
+        assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unclaimed_ipc_client_receives_no_events_and_times_out_before_hello() {
+        let root =
+            std::env::temp_dir().join(format!("bbt-ipc-unclaimed-{}", rand::random::<u64>()));
+        let state = AppState::new(root.clone(), "token".into(), CompanionConfig::default())
+            .unwrap()
+            .0;
+        let (server_side, client_side) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        let server_state = state.clone();
+        let task = tokio::spawn(async move {
+            handle_ipc_connection(
+                server_read,
+                server_write,
+                server_state,
+                Duration::from_millis(80),
+            )
+            .await
+        });
+
+        // Broadcast room/runtime events while the connection is still unclaimed.
+        let _ = state.events.send(Envelope::new(
+            "room.snapshot",
+            1,
+            serde_json::json!({"id":"secret-room"}),
+        ));
+        let _ = state.events.send(Envelope::new(
+            "runtime.snapshot",
+            2,
+            serde_json::json!({"connection":"hosting"}),
+        ));
+
+        let mut client_reader = BufReader::new(client_side);
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read =
+                tokio::time::timeout(Duration::from_secs(2), client_reader.read_line(&mut line))
+                    .await
+                    .expect("unclaimed IPC connection must time out")
+                    .unwrap();
+            if read == 0 {
+                break;
+            }
+            lines.push(line.clone());
+        }
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            lines.len(),
+            1,
+            "only the handshake timeout error may be sent"
+        );
+        let response: Envelope = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(response.kind, "runtime.error");
+        assert_eq!(response.payload["code"], "client.handshake_required");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn partial_ipc_frame_survives_select_cancellation_under_event_flood() {
+        let root = std::env::temp_dir().join(format!("bbt-ipc-cancel-{}", rand::random::<u64>()));
+        let state = AppState::new(root.clone(), "token".into(), CompanionConfig::default())
+            .unwrap()
+            .0;
+        let (server_side, client_side) = tokio::io::duplex(16 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        let (client_read, mut client_write) = tokio::io::split(client_side);
+        let server_state = state.clone();
+        let task = tokio::spawn(async move {
+            handle_ipc_connection(
+                server_read,
+                server_write,
+                server_state,
+                Duration::from_secs(2),
+            )
+            .await
+        });
+
+        let hello = Envelope::new(
+            "client.hello",
+            0,
+            serde_json::json!({
+                "instanceId":"cancel-safe-game",
+                "clientVersion":"test",
+                "gameVersion":"1.7.1a (Early Access)[d40b7083]"
+            }),
+        );
+        client_write
+            .write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes())
+            .await
+            .unwrap();
+
+        let mut client_reader = BufReader::new(client_read);
+        let mut ready_line = String::new();
+        client_reader.read_line(&mut ready_line).await.unwrap();
+        let ready: Envelope = serde_json::from_str(&ready_line).unwrap();
+        assert_eq!(ready.kind, "runtime.ready");
+
+        // Split a client.ping frame across multiple writes while flooding events
+        // so the server's tokio::select! repeatedly cancels read_ipc_line mid-frame.
+        let ping = Envelope::new(
+            "client.ping",
+            42,
+            serde_json::json!({"requestId":"ping-42"}),
+        );
+        let encoded = format!("{}\n", serde_json::to_string(&ping).unwrap());
+        let split_a = encoded.len() / 3;
+        let split_b = (encoded.len() * 2) / 3;
+
+        client_write
+            .write_all(&encoded.as_bytes()[..split_a])
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+        for seq in 1..=20 {
+            let _ = state.events.send(Envelope::new(
+                "room.snapshot",
+                seq,
+                serde_json::json!({"seq":seq}),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        client_write
+            .write_all(&encoded.as_bytes()[split_a..split_b])
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+        for seq in 21..=40 {
+            let _ = state.events.send(Envelope::new(
+                "room.snapshot",
+                seq,
+                serde_json::json!({"seq":seq}),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        client_write
+            .write_all(&encoded.as_bytes()[split_b..])
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let heartbeat = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = client_reader.read_line(&mut line).await.unwrap();
+                assert!(n > 0, "IPC connection closed unexpectedly");
+                let event: Envelope = serde_json::from_str(&line).unwrap();
+                assert_ne!(
+                    event.kind, "runtime.error",
+                    "split frame must not corrupt into runtime.error: {event:?}"
+                );
+                if event.kind == "runtime.heartbeat" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("server must decode split IPC line intact");
+        assert_eq!(heartbeat.payload["requestId"], "ping-42");
+
+        drop(client_write);
+        drop(client_reader);
+        task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
