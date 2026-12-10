@@ -1060,3 +1060,166 @@ async fn host_request_rejects_out_of_range_ports_instead_of_truncating() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn stop_close_setlist_and_shutdown_clear_stale_obs_exports() {
+    let root = temporary("obs-export-clearing");
+    let app = state(root.clone(), &"a".repeat(64)).await;
+    let host = app.room.read().await.snapshot.host_session_id.clone();
+    let exports_dir = root.join("exports");
+
+    // Lock chart into setlist so remove_setlist can clear it later.
+    let chart = app.room.read().await.snapshot.chart.clone().unwrap();
+    app.lock_chart(chart, true).await.unwrap();
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("song_name.txt")).unwrap(),
+        "Test"
+    );
+
+    // Assign slot A to host and populate stream + featured exports.
+    app.renderer
+        .configure(
+            "A",
+            RendererRequest {
+                participant_id: Some(host.clone()),
+                participant_name: Some("Host".into()),
+                mode: None,
+                width: None,
+                height: None,
+                fps: None,
+                delay_ms: Some(250),
+                featured: Some(true),
+            },
+        )
+        .unwrap();
+    app.exports
+        .publish_featured(Some(beatblock_online_companion::model::GameplayState {
+            player_name: "Host".into(),
+            ..Default::default()
+        }));
+    app.publish_room_exports().await;
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+        "Host"
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+        "Host"
+    );
+
+    // stop_renderer_slot must clear stream A and featured exports.
+    app.stop_renderer_slot("A").await.unwrap();
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+        ""
+    );
+
+    // Reassign slot A, then close_room -> must clear stream + featured exports.
+    app.renderer
+        .configure(
+            "A",
+            RendererRequest {
+                participant_id: Some(host.clone()),
+                participant_name: Some("Host".into()),
+                mode: None,
+                width: None,
+                height: None,
+                fps: None,
+                delay_ms: Some(250),
+                featured: Some(true),
+            },
+        )
+        .unwrap();
+    app.exports
+        .publish_featured(Some(beatblock_online_companion::model::GameplayState {
+            player_name: "Host".into(),
+            ..Default::default()
+        }));
+    app.publish_room_exports().await;
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+        "Host"
+    );
+
+    app.close_room().await.unwrap();
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+        ""
+    );
+
+    // Reassign slot A, then leave_room -> must clear stream, song_name, and featured exports.
+    app.renderer
+        .configure(
+            "A",
+            RendererRequest {
+                participant_id: Some(host.clone()),
+                participant_name: Some("Host".into()),
+                mode: None,
+                width: None,
+                height: None,
+                fps: None,
+                delay_ms: Some(250),
+                featured: Some(true),
+            },
+        )
+        .unwrap();
+    app.exports
+        .publish_featured(Some(beatblock_online_companion::model::GameplayState {
+            player_name: "Host".into(),
+            ..Default::default()
+        }));
+    app.publish_room_exports().await;
+    app.exports.flush();
+
+    app.leave_room().await.unwrap();
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("song_name.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+        ""
+    );
+
+    // Shutdown exports must reset room/song/stream/featured exports before flush.
+    app.exports
+        .publish_featured(Some(beatblock_online_companion::model::GameplayState {
+            player_name: "Stale".into(),
+            ..Default::default()
+        }));
+    app.exports.flush();
+    app.renderer.stop_all();
+    app.publish_shutdown_exports().await;
+    app.exports.flush();
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("room_name.txt")).unwrap(),
+        "Offline practice"
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("song_name.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+        ""
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

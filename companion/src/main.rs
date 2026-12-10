@@ -293,6 +293,7 @@ fn main() -> Result<()> {
         state.cancel_background_tasks();
         state.release_nat_mapping().await;
         state.renderer.stop_all();
+        state.publish_shutdown_exports().await;
         state.network.shutdown().await;
         state.exports.flush();
     });

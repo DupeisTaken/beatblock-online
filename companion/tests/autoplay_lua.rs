@@ -135,6 +135,22 @@ local Renderer=(function()
 {renderer}
 end)()
 os.getenv=originalGetenv
+local mockTime=0
+local mockTitle='Beatblock'
+love={{
+  timer={{getTime=function() return mockTime end}},
+  window={{
+    getTitle=function() return mockTitle end,
+    setTitle=function(value) mockTitle=value end,
+  }},
+}}
+assert(Renderer.ensureWindowIdentity(true))
+assert(mockTitle=='Beatblock Online Autoplay')
+-- A later native reset must be corrected after the bounded poll interval.
+mockTitle='Beatblock'
+mockTime=2
+assert(Renderer.ensureWindowIdentity(false))
+assert(mockTitle=='Beatblock Online Autoplay')
 assert(Renderer.decodeHexUtf8('437573746f6d204c6576656c732f323465656576302defbfa52f')
   == 'Custom Levels/24eeev0-\239\191\165/')
 assert(Renderer.decodeHexUtf8('e8b685e7baa7e99abee5baa6') == '\232\182\133\231\186\167\233\154\190\229\186\166')
@@ -703,6 +719,55 @@ end)()
 {scenarios}
 "#
     ));
+}
+
+#[test]
+fn renderer_decodes_hex_utf8_stream_paths_and_writes_unicode_error_file() {
+    let renderer = include_str!("../../mod/shared/bbt/renderer.lua");
+    let root = std::env::temp_dir()
+        .join(format!("bbt-lua-utf8-{}", rand::random::<u64>()))
+        .join("用户-José-太郎");
+    std::fs::create_dir_all(&root).unwrap();
+    let frame_path = root.join("stream-A.bbtframe");
+    let state_path = root.join("stream-A.bbtstate");
+    let score_path = root.join("stream-A.bbtscore");
+    let error_path = root.join("stream-A.bbterror");
+    let frame_hex = hex::encode(frame_path.to_string_lossy().as_bytes());
+    let state_hex = hex::encode(state_path.to_string_lossy().as_bytes());
+    let score_hex = hex::encode(score_path.to_string_lossy().as_bytes());
+    let error_hex = hex::encode(error_path.to_string_lossy().as_bytes());
+    execute(&format!(
+        r#"
+local originalGetenv=os.getenv
+os.getenv=function(name)
+  if name=='BBT_RENDERER_STREAM' then return 'A' end
+  if name=='BBT_RENDERER_FRAME_PATH' then return 'corrupted-acp-frame' end
+  if name=='BBT_RENDERER_STATE_PATH' then return 'corrupted-acp-state' end
+  if name=='BBT_RENDERER_SCORE_PATH' then return 'corrupted-acp-score' end
+  if name=='BBT_RENDERER_ERROR_PATH' then return 'corrupted-acp-error' end
+  if name=='BBT_RENDERER_FRAME_PATH_HEX' then return '{frame_hex}' end
+  if name=='BBT_RENDERER_STATE_PATH_HEX' then return '{state_hex}' end
+  if name=='BBT_RENDERER_SCORE_PATH_HEX' then return '{score_hex}' end
+  if name=='BBT_RENDERER_ERROR_PATH_HEX' then return '{error_hex}' end
+  return originalGetenv(name)
+end
+local Renderer=(function()
+{renderer}
+end)()
+os.getenv=originalGetenv
+assert(Renderer.active == true)
+assert(Renderer.framePath == Renderer.decodeHexUtf8('{frame_hex}'))
+assert(Renderer.statePath == Renderer.decodeHexUtf8('{state_hex}'))
+assert(Renderer.scorePath == Renderer.decodeHexUtf8('{score_hex}'))
+assert(Renderer.errorPath == Renderer.decodeHexUtf8('{error_hex}'))
+Renderer.reportError('unicode error diagnostic')
+"#
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&error_path).unwrap(),
+        "unicode error diagnostic"
+    );
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
 
 fn execute(source: &str) {

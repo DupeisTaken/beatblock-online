@@ -2328,7 +2328,7 @@ fn validate_online_recovery_contract(directory: &Path) -> Result<()> {
         ("bbt/core.lua", "message.type == 'runtime.heartbeat'"),
         ("bbt/ipc_thread.lua", "runtime.disconnected"),
         ("bbt/ipc_thread.lua", "launchAttempts"),
-        ("bbt/ipc_thread.lua", "CreateProcessA"),
+        ("bbt/ipc_thread.lua", "CreateProcessW"),
         ("lovely/hooks.toml", "loc.json.bbtOnline"),
         ("bbt/core.lua", "protocolVersion = 3"),
         ("bbt/online_state.lua", "local function bounded"),
