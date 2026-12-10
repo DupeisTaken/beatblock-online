@@ -46,6 +46,22 @@ pub struct HostRoomOptions {
     pub modifiers: crate::model::RoomModifiers,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChartLocation {
+    pub package_path: Option<PathBuf>,
+    pub level_path: Option<String>,
+}
+
+pub(crate) fn active_chart_identity(
+    snapshot: &RoomSnapshot,
+) -> (Option<String>, Option<ChartLock>) {
+    let entry_id = snapshot
+        .current_setlist_index
+        .and_then(|index| snapshot.setlist.get(index))
+        .map(|entry| entry.id.clone());
+    (entry_id, snapshot.chart.clone())
+}
+
 fn validated_room_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 80 {
@@ -67,10 +83,12 @@ fn transferable_chart_for_participant(
     if !participant.admitted || !participant.connected {
         anyhow::bail!("join and receive host admission before requesting a chart");
     }
-    if participant.role == ParticipantRole::Spectator {
+    let is_commentator =
+        participant.role == ParticipantRole::Spectator && participant.commentator_access;
+    if participant.role == ParticipantRole::Spectator && !is_commentator {
         anyhow::bail!("spectators do not need the locked gameplay chart");
     }
-    if participant.verified {
+    if !is_commentator && participant.verified {
         anyhow::bail!("the local chart already matches the host lock");
     }
     let chart = snapshot
@@ -944,11 +962,8 @@ mod tests {
         let root = temporary("kick-validate-order");
         let (state, _) =
             AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
-        let mut room = RoomEngine::host(
-            "Active".into(),
-            "Host".into(),
-            AdmissionMode::HostApproval,
-        );
+        let mut room =
+            RoomEngine::host("Active".into(), "Host".into(), AdmissionMode::HostApproval);
         let host = room.snapshot.host_session_id.clone();
         let racer = room.request_join("Racer", ParticipantRole::Player).unwrap();
         room.admit(&racer, true, ParticipantRole::Player).unwrap();
@@ -986,11 +1001,7 @@ mod tests {
             .await
             .is_err());
         assert!(state.room.read().await.player(&racer).is_some());
-        assert!(state
-            .commentator_subscribers
-            .read()
-            .await
-            .contains(&racer));
+        assert!(state.commentator_subscribers.read().await.contains(&racer));
         assert!(events.try_recv().is_err());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1108,6 +1119,704 @@ mod tests {
         assert!(events.try_recv().is_err());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    fn write_test_zip(path: &Path, entry_name: &str, contents: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(entry_name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(contents).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_original_zip_survives_offer_preparation_acceptance_rejection_error_and_disconnect(
+    ) {
+        let root = temporary("zip-data-loss");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let original_zip = root.join("Custom Levels").join("Original.zip");
+        write_test_zip(&original_zip, "level.json", b"precious host chart");
+        let original_bytes = std::fs::read(&original_zip).unwrap();
+        let canonical = crate::chart_hash::canonical_chart_hash(&original_zip).unwrap();
+
+        let mut room = RoomEngine::host(
+            "ZipSafety".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let chart = ChartLock {
+            hash: canonical.hash.clone(),
+            package_name: "Original.zip".into(),
+            song_name: "Original".into(),
+            variant: "Hard".into(),
+            expected_max_hits: 50,
+            official: false,
+            transfer_mode: ChartTransferMode::HostTransfer,
+        };
+        room.lock_chart(chart.clone(), false).unwrap();
+        let peer_reject = room
+            .request_join("RejectPeer", ParticipantRole::Player)
+            .unwrap();
+        let peer_disconnect = room
+            .request_join("DisconnectPeer", ParticipantRole::Player)
+            .unwrap();
+        let peer_accept = room
+            .request_join("AcceptPeer", ParticipantRole::Player)
+            .unwrap();
+        *state.room.write().await = room;
+        state.is_host.store(true, Ordering::Release);
+        *state.selected_chart_package_path.write().await = Some(original_zip.clone());
+
+        // 1) Offer preparation error (network send fails because peer has no QUIC socket)
+        // must clean up only the staged copy under transfer-outgoing/.
+        assert!(state
+            .prepare_chart_transfer_offer(peer_reject.clone(), chart.clone(), original_zip.clone())
+            .await
+            .is_err());
+        assert!(original_zip.is_file());
+        assert_eq!(std::fs::read(&original_zip).unwrap(), original_bytes);
+
+        // 2) Rejection deletes only the managed staged file, never the host's original zip.
+        let outgoing_dir = root.join("transfer-outgoing");
+        let staged_reject = crate::transfer::archive_chart_directory(
+            &original_zip,
+            &outgoing_dir.join("req-reject.zip"),
+        )
+        .unwrap();
+        assert_ne!(staged_reject, original_zip);
+        let offer = crate::transfer::inspect_offer(&staged_reject, "room host").unwrap();
+        let make_header = |request_id: &str| ChartTransferHeader {
+            request_id: request_id.into(),
+            name: offer.name.clone(),
+            size: offer.size,
+            archive_sha256: offer.sha256.clone(),
+            chart_hash: canonical.hash.clone(),
+            contains_executable_content: false,
+        };
+        state.pending_transfer_offers.write().await.insert(
+            peer_reject.clone(),
+            (staged_reject.clone(), make_header("req-reject")),
+        );
+        state
+            .handle_network_event(NetworkEvent::Envelope {
+                session_id: peer_reject,
+                envelope: Envelope::new(
+                    "chart.transfer_decision",
+                    1,
+                    json!({"requestId": "req-reject", "accept": false}),
+                ),
+            })
+            .await
+            .unwrap();
+        assert!(!staged_reject.exists());
+        assert!(original_zip.is_file());
+
+        // 3) Disconnect deletes only the managed staged file.
+        let staged_disconnect = crate::transfer::archive_chart_directory(
+            &original_zip,
+            &outgoing_dir.join("req-disconnect.zip"),
+        )
+        .unwrap();
+        state.pending_transfer_offers.write().await.insert(
+            peer_disconnect.clone(),
+            (staged_disconnect.clone(), make_header("req-disconnect")),
+        );
+        state
+            .handle_network_event(NetworkEvent::Disconnected {
+                session_id: peer_disconnect,
+                reason: "dropped".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!staged_disconnect.exists());
+        assert!(original_zip.is_file());
+
+        // 4) Acceptance (completion or send error) deletes only the managed staged file.
+        let staged_accept = crate::transfer::archive_chart_directory(
+            &original_zip,
+            &outgoing_dir.join("req-accept.zip"),
+        )
+        .unwrap();
+        state.pending_transfer_offers.write().await.insert(
+            peer_accept.clone(),
+            (staged_accept.clone(), make_header("req-accept")),
+        );
+        state
+            .handle_network_event(NetworkEvent::Envelope {
+                session_id: peer_accept,
+                envelope: Envelope::new(
+                    "chart.transfer_decision",
+                    2,
+                    json!({"requestId": "req-accept", "accept": true}),
+                ),
+            })
+            .await
+            .unwrap();
+        // Wait briefly for the spawned transfer task to finish and remove staged_accept.
+        for _ in 0..40 {
+            if !staged_accept.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(!staged_accept.exists());
+        assert!(original_zip.is_file());
+        assert_eq!(std::fs::read(&original_zip).unwrap(), original_bytes);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_transfer_uses_physical_package_path_and_notifies_peer_on_failure() {
+        let host_root = temporary("host-path-sep");
+        let client_root = temporary("client-path-sep");
+        let (host_state, mut host_net_rx) = AppState::new(
+            host_root.clone(),
+            "token".into(),
+            CompanionConfig::default(),
+        )
+        .unwrap();
+        let (client_state, mut client_net_rx) = AppState::new(
+            client_root.clone(),
+            "token".into(),
+            CompanionConfig::default(),
+        )
+        .unwrap();
+
+        let address = host_state
+            .network
+            .start_host(0, "correct horse".into())
+            .await
+            .unwrap();
+        let mut room = RoomEngine::host(
+            "TransferRoom".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let chart_dir = host_root.join("real-disk-chart");
+        std::fs::create_dir_all(&chart_dir).unwrap();
+        std::fs::write(chart_dir.join("level.json"), b"real chart data").unwrap();
+        let canonical = crate::chart_hash::canonical_chart_hash(&chart_dir).unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: canonical.hash.clone(),
+                package_name: "real-disk-chart".into(),
+                song_name: "Real Chart".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 10,
+                official: false,
+                transfer_mode: ChartTransferMode::HostTransfer,
+            },
+            false,
+        )
+        .unwrap();
+        *host_state.room.write().await = room;
+        host_state.is_host.store(true, Ordering::Release);
+        // Virtual LÖVE path does NOT exist on disk, while physical path does!
+        *host_state.selected_chart_path.write().await = Some("Custom Levels/VirtualOnly/".into());
+        *host_state.selected_chart_package_path.write().await = Some(chart_dir.clone());
+
+        let _client_session = client_state
+            .network
+            .join(address, "correct horse", "Guest", ParticipantRole::Player)
+            .await
+            .unwrap();
+        let peer_id = loop {
+            if let NetworkEvent::Authenticated {
+                session_id,
+                hosting: true,
+                ..
+            } = tokio::time::timeout(std::time::Duration::from_secs(3), host_net_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                break session_id;
+            }
+        };
+        host_state
+            .room
+            .write()
+            .await
+            .request_join_with_id(peer_id.clone(), "Guest", ParticipantRole::Player)
+            .unwrap();
+
+        // Eligible request succeeds using physical package_path despite virtual levelPath.
+        host_state
+            .handle_network_event(NetworkEvent::Envelope {
+                session_id: peer_id.clone(),
+                envelope: Envelope::new(
+                    "chart.transfer_request",
+                    1,
+                    json!({"chartHash": canonical.hash}),
+                ),
+            })
+            .await
+            .unwrap();
+        let offer_envelope = loop {
+            if let NetworkEvent::Envelope { envelope, .. } =
+                tokio::time::timeout(std::time::Duration::from_secs(3), client_net_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                if envelope.kind == "chart.transfer_offer" {
+                    break envelope;
+                }
+            }
+        };
+        assert_eq!(offer_envelope.payload["chartHash"], canonical.hash);
+
+        // Now delete the physical chart and clear pending offer so prepare_chart_transfer_offer fails.
+        host_state.clear_pending_transfer_offers().await;
+        std::fs::remove_dir_all(&chart_dir).unwrap();
+        host_state
+            .handle_network_event(NetworkEvent::Envelope {
+                session_id: peer_id,
+                envelope: Envelope::new(
+                    "chart.transfer_request",
+                    2,
+                    json!({"chartHash": canonical.hash}),
+                ),
+            })
+            .await
+            .unwrap();
+        let failed_envelope = loop {
+            if let NetworkEvent::Envelope { envelope, .. } =
+                tokio::time::timeout(std::time::Duration::from_secs(3), client_net_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                if envelope.kind == "chart.transfer_failed" {
+                    break envelope;
+                }
+            }
+        };
+        assert!(failed_envelope.payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer exists"));
+
+        client_state.network.shutdown().await;
+        host_state.network.shutdown().await;
+        let _ = std::fs::remove_dir_all(host_root);
+        let _ = std::fs::remove_dir_all(client_root);
+    }
+
+    #[tokio::test]
+    async fn auto_match_uses_physical_package_path_and_preserves_virtual_level_path() {
+        let root = temporary("auto-match-physical");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let chart_dir = root.join("physical-chart");
+        std::fs::create_dir_all(&chart_dir).unwrap();
+        std::fs::write(chart_dir.join("level.json"), b"local match chart").unwrap();
+        let canonical = crate::chart_hash::canonical_chart_hash(&chart_dir).unwrap();
+
+        let mut room = RoomEngine::host(
+            "AutoMatch".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let player = room
+            .request_join("Player", ParticipantRole::Player)
+            .unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: canonical.hash.clone(),
+                package_name: "physical-chart".into(),
+                song_name: "Physical".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 10,
+                official: false,
+                transfer_mode: ChartTransferMode::HostTransfer,
+            },
+            false,
+        )
+        .unwrap();
+        *state.local_session_id.write().await = Some(player);
+        *state.room.write().await = room;
+        state
+            .chart_paths
+            .write()
+            .await
+            .insert(canonical.hash.clone(), "Custom Levels/Physical/".into());
+        state
+            .chart_package_paths
+            .write()
+            .await
+            .insert(canonical.hash.clone(), chart_dir.clone());
+        let mut events = state.events.subscribe();
+
+        state.try_auto_match_locked_chart().await;
+
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.kind, "chart.verification");
+        assert_eq!(event.payload["verified"], true);
+        assert_eq!(
+            state.selected_chart_path.read().await.as_deref(),
+            Some("Custom Levels/Physical/")
+        );
+        assert_eq!(
+            state.selected_chart_package_path.read().await.as_deref(),
+            Some(chart_dir.as_path())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn received_transfer_canonical_mismatch_does_not_leak_cache_or_mix_hash_index() {
+        let root = temporary("install-canonical-cleanup");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let archive = root.join("incoming.zip");
+        write_test_zip(&archive, "level.json", b"mismatch chart");
+        let offer = crate::transfer::inspect_offer(&archive, "room host").unwrap();
+        let wrong_chart_hash = "e".repeat(64);
+
+        let mut room = RoomEngine::host(
+            "CacheClean".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let peer = room
+            .request_join("Player", ParticipantRole::Player)
+            .unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: wrong_chart_hash.clone(),
+                package_name: "incoming.zip".into(),
+                song_name: "Incoming".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 10,
+                official: false,
+                transfer_mode: ChartTransferMode::HostTransfer,
+            },
+            false,
+        )
+        .unwrap();
+        *state.local_session_id.write().await = Some(peer);
+        *state.room.write().await = room;
+
+        let err = state
+            .install_received_chart_transfer(
+                ChartTransferHeader {
+                    request_id: "req-mismatch".into(),
+                    name: "incoming.zip".into(),
+                    size: offer.size,
+                    archive_sha256: offer.sha256.clone(),
+                    chart_hash: wrong_chart_hash,
+                    contains_executable_content: false,
+                },
+                archive,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("canonical chart hash"));
+        let cache = root.join("chart-cache");
+        assert!(!cache.join(&offer.sha256).exists());
+        assert!(!cache.join(".hash-index").exists());
+
+        // Now install a valid archive and confirm hash-index stays separate from chart-cache.
+        let valid_archive = root.join("valid.zip");
+        write_test_zip(&valid_archive, "level.json", b"valid chart");
+        let valid_offer = crate::transfer::inspect_offer(&valid_archive, "room host").unwrap();
+        let valid_canonical = crate::chart_hash::canonical_chart_hash(&valid_archive).unwrap();
+        state
+            .room
+            .write()
+            .await
+            .lock_chart(
+                ChartLock {
+                    hash: valid_canonical.hash.clone(),
+                    package_name: "valid.zip".into(),
+                    song_name: "Valid".into(),
+                    variant: "Hard".into(),
+                    expected_max_hits: 10,
+                    official: false,
+                    transfer_mode: ChartTransferMode::HostTransfer,
+                },
+                false,
+            )
+            .unwrap();
+        state
+            .install_received_chart_transfer(
+                ChartTransferHeader {
+                    request_id: "req-valid".into(),
+                    name: "valid.zip".into(),
+                    size: valid_offer.size,
+                    archive_sha256: valid_offer.sha256.clone(),
+                    chart_hash: valid_canonical.hash.clone(),
+                    contains_executable_content: false,
+                },
+                valid_archive,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(cache
+            .join(&valid_offer.sha256)
+            .join(".bbt-chart-hash")
+            .is_file());
+        assert!(root.join("chart-hash-index").is_dir());
+        assert!(!cache.join(".hash-index").exists());
+        // clear_cache with canonical hash must protect the active chart!
+        crate::transfer::clear_cache(&cache, Some(&valid_canonical.hash)).unwrap();
+        assert!(cache.join(&valid_offer.sha256).join("level.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn commentator_can_request_and_auto_match_custom_chart_transfers() {
+        let root = temporary("commentator-transfer");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let cached_dir = root.join("chart-cache").join("1".repeat(64));
+        std::fs::create_dir_all(&cached_dir).unwrap();
+        std::fs::write(cached_dir.join("level.json"), b"commentator chart").unwrap();
+        let canonical = crate::chart_hash::canonical_chart_hash(&cached_dir).unwrap();
+        std::fs::write(
+            cached_dir.join(".bbt-chart-hash"),
+            format!("{}\n", canonical.hash),
+        )
+        .unwrap();
+
+        let mut room = RoomEngine::host(
+            "Broadcast".into(),
+            "Host".into(),
+            AdmissionMode::HostApproval,
+        );
+        let commentator = room
+            .request_join("Caster", ParticipantRole::Spectator)
+            .unwrap();
+        room.admit(&commentator, true, ParticipantRole::Spectator)
+            .unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: canonical.hash.clone(),
+                package_name: "commentator-chart".into(),
+                song_name: "Broadcast Song".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 10,
+                official: false,
+                transfer_mode: ChartTransferMode::HostTransfer,
+            },
+            false,
+        )
+        .unwrap();
+        room.set_auto_request_chart_transfers(true).unwrap();
+
+        // Ordinary spectator is still denied.
+        assert!(
+            transferable_chart_for_participant(&room.snapshot, &commentator, &canonical.hash)
+                .is_err()
+        );
+
+        // Grant commentator access: spectator.verified is true, yet commentator MUST be eligible.
+        room.set_commentator_access(&commentator, true).unwrap();
+        assert_eq!(
+            transferable_chart_for_participant(&room.snapshot, &commentator, &canonical.hash)
+                .unwrap()
+                .hash,
+            canonical.hash
+        );
+
+        // Configure a waiting broadcast plan for the Commentator mirror.
+        *state.local_session_id.write().await = Some(commentator);
+        *state.room.write().await = room;
+        state.local_mirror_enabled.store(true, Ordering::Release);
+        let mut slot = crate::model::RendererSlot::defaults("A", true);
+        slot.active = true;
+        slot.participant_id = Some("player-1".into());
+        slot.participant_name = Some("Player 1".into());
+        *state.broadcast_plan.write().await =
+            BroadcastPlan::from_slots(1, unix_ms(), &[slot], false);
+        state.apply_broadcast_plan_locally().await;
+        assert!(state
+            .renderer
+            .slot("A")
+            .unwrap()
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("locate or accept the locked chart")));
+
+        // Auto-match finds the cached chart and re-applies the broadcast plan.
+        let mut events = state.events.subscribe();
+        state.try_auto_match_locked_chart().await;
+        assert_eq!(
+            state.selected_chart_package_path.read().await.as_deref(),
+            Some(cached_dir.as_path())
+        );
+        // The slot moved past the "locate or accept the locked chart" waiting state.
+        assert!(state
+            .renderer
+            .slot("A")
+            .unwrap()
+            .last_error
+            .as_deref()
+            .is_none_or(|err| !err.contains("locate or accept the locked chart")));
+
+        // A second 20 Hz snapshot must NOT send a redundant automatic transfer request.
+        state.try_auto_match_locked_chart().await;
+        let mut saw_auto_request = false;
+        while let Ok(event) = events.try_recv() {
+            if event.kind == "chart.transfer_requested" {
+                saw_auto_request = true;
+            }
+        }
+        assert!(!saw_auto_request);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn changing_or_closing_active_chart_clears_pending_transfer_offers_and_temp_files() {
+        let root = temporary("stale-offers");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let room = RoomEngine::host("Offers".into(), "Host".into(), AdmissionMode::PasswordOnly);
+        let host = room.snapshot.host_session_id.clone();
+        *state.room.write().await = room;
+        *state.local_session_id.write().await = Some(host);
+        state.is_host.store(true, Ordering::Release);
+
+        let make_chart = |digit: char, name: &str| ChartLock {
+            hash: digit.to_string().repeat(64),
+            package_name: name.into(),
+            song_name: name.into(),
+            variant: "Hard".into(),
+            expected_max_hits: 10,
+            official: false,
+            transfer_mode: ChartTransferMode::HostTransfer,
+        };
+        let insert_offer = |label: &str| {
+            let path = root.join("transfer-outgoing").join(format!("{label}.zip"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"staged").unwrap();
+            let header = ChartTransferHeader {
+                request_id: label.into(),
+                name: format!("{label}.zip"),
+                size: 6,
+                archive_sha256: "a".repeat(64),
+                chart_hash: "1".repeat(64),
+                contains_executable_content: false,
+            };
+            (path, header)
+        };
+
+        // 1) lock_chart switching active chart clears pending offers.
+        state
+            .lock_chart(make_chart('1', "One"), true)
+            .await
+            .unwrap();
+        let (offer1, header1) = insert_offer("offer-1");
+        state
+            .pending_transfer_offers
+            .write()
+            .await
+            .insert("peer-1".into(), (offer1.clone(), header1));
+
+        // Appending a second setlist entry does NOT change the active chart, so offer stays.
+        state
+            .lock_chart(make_chart('2', "Two"), true)
+            .await
+            .unwrap();
+        assert!(offer1.exists());
+        assert!(state
+            .pending_transfer_offers
+            .read()
+            .await
+            .contains_key("peer-1"));
+
+        // Removing the active setlist entry is rejected and preserves the pending offer;
+        // removing a future setlist entry keeps the active chart and its pending offer.
+        assert!(state.remove_setlist(0).await.is_err());
+        state.remove_setlist(1).await.unwrap();
+        assert!(offer1.exists());
+        assert!(state
+            .pending_transfer_offers
+            .read()
+            .await
+            .contains_key("peer-1"));
+
+        // 2) advance_setlist changes the active chart and clears pending offers.
+        state
+            .lock_chart(make_chart('3', "Three"), true)
+            .await
+            .unwrap();
+        state.room.write().await.snapshot.lifecycle = crate::model::RoomLifecycle::Results;
+        state.advance_setlist().await.unwrap();
+        assert!(!offer1.exists());
+        assert!(state.pending_transfer_offers.read().await.is_empty());
+
+        // 3) Replacing with a one-off chart clears pending offers.
+        let (offer3, header3) = insert_offer("offer-3");
+        state
+            .pending_transfer_offers
+            .write()
+            .await
+            .insert("peer-3".into(), (offer3.clone(), header3));
+        state
+            .lock_chart(make_chart('4', "Four"), false)
+            .await
+            .unwrap();
+        assert!(!offer3.exists());
+        assert!(state.pending_transfer_offers.read().await.is_empty());
+
+        // 4) close_room clears pending offers.
+        let (offer4, header4) = insert_offer("offer-4");
+        state
+            .pending_transfer_offers
+            .write()
+            .await
+            .insert("peer-4".into(), (offer4.clone(), header4));
+        state.close_room().await.unwrap();
+        assert!(!offer4.exists());
+        assert!(state.pending_transfer_offers.read().await.is_empty());
+
+        // 5) leave_room clears pending offers.
+        let (offer5, header5) = insert_offer("offer-5");
+        state
+            .pending_transfer_offers
+            .write()
+            .await
+            .insert("peer-5".into(), (offer5.clone(), header5));
+        state.leave_room().await.unwrap();
+        assert!(!offer5.exists());
+        assert!(state.pending_transfer_offers.read().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn transport_chart_transfer_failed_emits_chart_transfer_failed_event() {
+        let root = temporary("transport-transfer-failed");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut events = state.events.subscribe();
+
+        state
+            .handle_network_event(NetworkEvent::ChartTransferFailed {
+                session_id: "host-session".into(),
+                request_id: "req-stalled".into(),
+                reason: "chart transfer stalled for 30 seconds".into(),
+            })
+            .await
+            .unwrap();
+
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.kind, "chart.transfer_failed");
+        assert_eq!(event.payload["requestId"], "req-stalled");
+        assert_eq!(
+            event.payload["message"],
+            "chart transfer stalled for 30 seconds"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[derive(Clone)]
@@ -1135,6 +1844,8 @@ pub struct AppState {
     room_dirty: Arc<AtomicBool>,
     pub selected_chart_path: Arc<RwLock<Option<String>>>,
     pub chart_paths: Arc<RwLock<HashMap<String, String>>>,
+    pub selected_chart_package_path: Arc<RwLock<Option<PathBuf>>>,
+    pub chart_package_paths: Arc<RwLock<HashMap<String, PathBuf>>>,
     pub broadcast_plan: Arc<RwLock<BroadcastPlan>>,
     broadcast_revision: Arc<AtomicU64>,
     commentator_subscribers: Arc<RwLock<HashSet<String>>>,
@@ -1217,6 +1928,8 @@ impl AppState {
                 room_dirty: Arc::new(AtomicBool::new(false)),
                 selected_chart_path: Arc::new(RwLock::new(None)),
                 chart_paths: Arc::new(RwLock::new(HashMap::new())),
+                selected_chart_package_path: Arc::new(RwLock::new(None)),
+                chart_package_paths: Arc::new(RwLock::new(HashMap::new())),
                 broadcast_plan: Arc::new(RwLock::new(BroadcastPlan::empty())),
                 broadcast_revision: Arc::new(AtomicU64::new(0)),
                 commentator_subscribers: Arc::new(RwLock::new(HashSet::new())),
@@ -1238,6 +1951,10 @@ impl AppState {
             },
             network_events_rx,
         ))
+    }
+
+    pub fn chart_hash_index_dir(&self) -> PathBuf {
+        self.data_dir.join("chart-hash-index")
     }
 
     pub async fn run_network_events(&self, mut receiver: mpsc::Receiver<NetworkEvent>) {
@@ -1617,6 +2334,15 @@ impl AppState {
                 // surface a stale manual Accept/Reject prompt to the game UI.
                 publish_message = false;
             }
+        } else if message.kind == "chart.transfer_failed" {
+            let failed_request = message.payload.get("requestId").and_then(Value::as_str);
+            let mut pending = self.pending_inbound_transfer_offer.write().await;
+            let matches_pending = pending.as_ref().is_some_and(|(_, offer)| {
+                failed_request.is_none() || failed_request == Some(offer.request_id.as_str())
+            });
+            if matches_pending {
+                *pending = None;
+            }
         } else if message.kind == "broadcast.plan" {
             let plan: BroadcastPlan = serde_json::from_value(message.payload.clone())?;
             let current_revision = self.broadcast_plan.read().await.revision;
@@ -1796,13 +2522,33 @@ impl AppState {
                         // but must not be able to consume packaging capacity.
                         let chart =
                             transferable_chart_for_participant(&room, &session_id, requested_hash)?;
-                        let selected = PathBuf::from(
-                            self.selected_chart_path
-                                .read()
-                                .await
-                                .clone()
-                                .context("the host chart package path is unavailable")?,
-                        );
+                        let selected = {
+                            let current = self.selected_chart_package_path.read().await.clone();
+                            match current {
+                                Some(path) => Some(path),
+                                None => self
+                                    .chart_package_paths
+                                    .read()
+                                    .await
+                                    .get(&chart.hash)
+                                    .cloned(),
+                            }
+                        };
+                        let Some(selected) = selected else {
+                            let reason = "the host chart package path is unavailable".to_owned();
+                            let _ = self
+                                .network
+                                .send_to(
+                                    &session_id,
+                                    Envelope::new(
+                                        "chart.transfer_failed",
+                                        0,
+                                        json!({"chartHash": chart.hash, "message": reason}),
+                                    ),
+                                )
+                                .await;
+                            anyhow::bail!(reason);
+                        };
                         if self
                             .pending_transfer_offers
                             .read()
@@ -1822,6 +2568,7 @@ impl AppState {
                         drop(active_builds);
                         let state = self.clone();
                         let recipient = session_id.clone();
+                        let chart_hash = chart.hash.clone();
                         tokio::spawn(async move {
                             let result = state
                                 .prepare_chart_transfer_offer(recipient.clone(), chart, selected)
@@ -1832,10 +2579,22 @@ impl AppState {
                                 .await
                                 .remove(&recipient);
                             if let Err(error) = result {
+                                let message = error.to_string();
+                                let _ = state
+                                    .network
+                                    .send_to(
+                                        &recipient,
+                                        Envelope::new(
+                                            "chart.transfer_failed",
+                                            0,
+                                            json!({"chartHash": chart_hash, "message": message}),
+                                        ),
+                                    )
+                                    .await;
                                 let _ = state.events.send(Envelope::new(
                                     "chart.transfer_failed",
                                     0,
-                                    json!({"message":error.to_string()}),
+                                    json!({"chartHash": chart_hash, "message": message}),
                                 ));
                             }
                         });
@@ -1888,10 +2647,27 @@ impl AppState {
                                     .map_err(|_| anyhow::anyhow!("chart transfer timed out"))
                                     .and_then(|result| result)
                                 {
+                                    let message = error.to_string();
+                                    let _ = network
+                                        .send_to(
+                                            &recipient,
+                                            Envelope::new(
+                                                "chart.transfer_failed",
+                                                0,
+                                                json!({
+                                                    "requestId": pending.1.request_id,
+                                                    "message": message
+                                                }),
+                                            ),
+                                        )
+                                        .await;
                                     let _ = events.send(Envelope::new(
                                         "chart.transfer_failed",
                                         0,
-                                        json!({"message":error.to_string()}),
+                                        json!({
+                                            "requestId": pending.1.request_id,
+                                            "message": message
+                                        }),
                                     ));
                                 }
                                 let _ = tokio::fs::remove_file(&pending.0).await;
@@ -2055,6 +2831,19 @@ impl AppState {
                     }
                 });
             }
+            NetworkEvent::ChartTransferFailed {
+                request_id, reason, ..
+            } => {
+                tracing::warn!(%request_id, %reason, "chart transfer failed");
+                let _ = self.events.send(Envelope::new(
+                    "chart.transfer_failed",
+                    0,
+                    json!({
+                        "requestId": request_id,
+                        "message": reason
+                    }),
+                ));
+            }
             NetworkEvent::Disconnected { session_id, reason } => {
                 if self.is_host.load(Ordering::Relaxed) {
                     self.room.write().await.disconnect(&session_id);
@@ -2136,39 +2925,34 @@ impl AppState {
             anyhow::bail!("received chart does not match the active lock");
         }
         let cache = self.data_dir.join("chart-cache");
+        let hash_index = self.chart_hash_index_dir();
         let archive_sha = header.archive_sha256.clone();
         let chart_hash = header.chart_hash.clone();
         let archive = path;
         let installed = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            let installed = crate::transfer::install_received_package(
+            crate::transfer::install_received_package_verified(
                 &archive,
                 &archive_sha,
+                &chart_hash,
                 &cache,
+                &hash_index,
                 executable_content_confirmed,
-            )?;
-            let canonical = crate::chart_hash::canonical_chart_hash_cached(
-                &installed,
-                cache.join(".hash-index"),
-            )?;
-            if canonical.hash != chart_hash {
-                anyhow::bail!(
-                    "transferred archive passed SHA-256 but its canonical chart hash is wrong"
-                );
-            }
-            std::fs::write(
-                installed.join(".bbt-chart-hash"),
-                format!("{}\n", canonical.hash),
-            )?;
-            Ok(installed)
+            )
         })
         .await??;
         let installed_text = installed.to_string_lossy().into_owned();
         *self.selected_chart_path.write().await = Some(installed_text.clone());
+        *self.selected_chart_package_path.write().await = Some(installed.clone());
         self.chart_paths
             .write()
             .await
             .insert(header.chart_hash.clone(), installed_text);
+        self.chart_package_paths
+            .write()
+            .await
+            .insert(header.chart_hash.clone(), installed);
         self.set_local_verified(true, None).await?;
+        self.apply_broadcast_plan_locally().await;
         let _ = self.events.send(Envelope::new(
             "chart.transfer_complete",
             0,
@@ -2203,8 +2987,13 @@ impl AppState {
         let chart_hash = chart.hash.clone();
         let (path, offer) = tokio::task::spawn_blocking(move || {
             let path = crate::transfer::archive_chart_directory(&selected, &outgoing)?;
-            let offer = crate::transfer::inspect_offer(&path, "room host")?;
-            Ok::<_, anyhow::Error>((path, offer))
+            match crate::transfer::inspect_offer(&path, "room host") {
+                Ok(offer) => Ok::<_, anyhow::Error>((path, offer)),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&path);
+                    Err(error)
+                }
+            }
         })
         .await??;
         let mut cleanup = TemporaryFileCleanup::new(path.clone());
@@ -2626,10 +3415,42 @@ impl AppState {
                 "Same Build cannot be re-enabled for an active room; create a new room to restore strict matching"
             );
         }
+        let old_official_hashes: Vec<(String, String, String)> = {
+            let room = self.room.read().await;
+            let mut entries = Vec::new();
+            if let Some(chart) = room.snapshot.chart.as_ref().filter(|chart| chart.official) {
+                entries.push((
+                    chart.hash.clone(),
+                    chart.package_name.clone(),
+                    chart.variant.clone(),
+                ));
+            }
+            for entry in &room.snapshot.setlist {
+                if entry.chart.official {
+                    entries.push((
+                        entry.chart.hash.clone(),
+                        entry.chart.package_name.clone(),
+                        entry.chart.variant.clone(),
+                    ));
+                }
+            }
+            entries
+        };
         self.room
             .write()
             .await
             .set_same_game_build_required(false)?;
+        if !old_official_hashes.is_empty() {
+            let mut paths = self.chart_paths.write().await;
+            for (old_hash, chart_id, variant) in old_official_hashes {
+                let new_hash = crate::room::official_chart_hash(false, "", &chart_id, &variant);
+                if new_hash != old_hash {
+                    if let Some(level_path) = paths.get(&old_hash).cloned() {
+                        paths.insert(new_hash, level_path);
+                    }
+                }
+            }
+        }
         self.network.relax_host_game_build_policy().await;
         self.broadcast_room().await
     }
@@ -2693,7 +3514,7 @@ impl AppState {
         self.commentator_subscribers.write().await.clear();
         self.commentator_statuses.write().await.clear();
         *self.broadcast_plan.write().await = BroadcastPlan::empty();
-        self.pending_transfer_offers.write().await.clear();
+        self.clear_pending_transfer_offers().await;
         *self.pending_inbound_transfer_offer.write().await = None;
         self.trusted_transfer_rooms.write().await.clear();
         self.active_transfer_builds.write().await.clear();
@@ -2709,26 +3530,40 @@ impl AppState {
         *self.room.write().await = RoomEngine::offline();
         *self.selected_chart_path.write().await = None;
         self.chart_paths.write().await.clear();
+        *self.selected_chart_package_path.write().await = None;
+        self.chart_package_paths.write().await.clear();
         self.sync_room_state().await?;
         self.publish_runtime_snapshot().await
     }
 
-    pub async fn lock_chart(&self, chart: ChartLock, append_to_setlist: bool) -> Result<()> {
-        self.require_host()?;
-        let previous_hash = self
-            .room
-            .read()
+    async fn clear_pending_transfer_offers(&self) {
+        let drained: Vec<(PathBuf, ChartTransferHeader)> = self
+            .pending_transfer_offers
+            .write()
             .await
-            .snapshot
-            .chart
-            .as_ref()
-            .map(|chart| chart.hash.clone());
-        if let Some(path) = self.selected_chart_path.read().await.clone() {
-            self.chart_paths
-                .write()
-                .await
-                .insert(chart.hash.clone(), path);
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for (path, _) in drained {
+            let _ = tokio::fs::remove_file(path).await;
         }
+    }
+
+    pub async fn lock_chart(&self, chart: ChartLock, append_to_setlist: bool) -> Result<()> {
+        self.lock_chart_with_location(chart, append_to_setlist, None)
+            .await
+    }
+
+    pub async fn lock_chart_with_location(
+        &self,
+        chart: ChartLock,
+        append_to_setlist: bool,
+        location: Option<ChartLocation>,
+    ) -> Result<()> {
+        self.require_host()?;
+        let previous_active = active_chart_identity(&self.room.read().await.snapshot);
+        let previous_hash = previous_active.1.as_ref().map(|chart| chart.hash.clone());
+        let chart_hash = chart.hash.clone();
         let pruned = {
             let mut room = self.room.write().await;
             let before = room
@@ -2749,20 +3584,52 @@ impl AppState {
                 .filter(|session_id| !remaining.contains(session_id.as_str()))
                 .collect::<Vec<_>>()
         };
+        match location {
+            Some(location) => {
+                if let Some(level_path) = location.level_path {
+                    self.chart_paths
+                        .write()
+                        .await
+                        .insert(chart_hash.clone(), level_path);
+                }
+                if let Some(package_path) = location.package_path {
+                    self.chart_package_paths
+                        .write()
+                        .await
+                        .insert(chart_hash, package_path);
+                }
+            }
+            None => {
+                if let Some(path) = self.selected_chart_path.read().await.clone() {
+                    self.chart_paths
+                        .write()
+                        .await
+                        .insert(chart_hash.clone(), path);
+                }
+                if let Some(path) = self.selected_chart_package_path.read().await.clone() {
+                    self.chart_package_paths
+                        .write()
+                        .await
+                        .insert(chart_hash, path);
+                }
+            }
+        }
         self.cleanup_pruned_participants(&pruned).await?;
-        let active_hash = self
-            .room
-            .read()
-            .await
-            .snapshot
-            .chart
-            .as_ref()
-            .map(|chart| chart.hash.clone());
+        let current_active = active_chart_identity(&self.room.read().await.snapshot);
+        let active_hash = current_active.1.as_ref().map(|chart| chart.hash.clone());
         *self.selected_chart_path.write().await = if let Some(hash) = active_hash.as_ref() {
             self.chart_paths.read().await.get(hash).cloned()
         } else {
             None
         };
+        *self.selected_chart_package_path.write().await = if let Some(hash) = active_hash.as_ref() {
+            self.chart_package_paths.read().await.get(hash).cloned()
+        } else {
+            None
+        };
+        if current_active != previous_active {
+            self.clear_pending_transfer_offers().await;
+        }
         self.broadcast_room().await?;
         if active_hash != previous_hash {
             self.relaunch_active_renderers().await;
@@ -2804,7 +3671,10 @@ impl AppState {
         {
             *self.selected_chart_path.write().await =
                 self.chart_paths.read().await.get(&hash).cloned();
+            *self.selected_chart_package_path.write().await =
+                self.chart_package_paths.read().await.get(&hash).cloned();
         }
+        self.clear_pending_transfer_offers().await;
         self.broadcast_room().await?;
         self.relaunch_active_renderers().await;
         Ok(())
@@ -2827,28 +3697,24 @@ impl AppState {
 
     pub async fn remove_setlist(&self, index: usize) -> Result<()> {
         self.require_host()?;
-        let previous_hash = self
-            .room
-            .read()
-            .await
-            .snapshot
-            .chart
-            .as_ref()
-            .map(|chart| chart.hash.clone());
+        let previous_active = active_chart_identity(&self.room.read().await.snapshot);
+        let previous_hash = previous_active.1.as_ref().map(|chart| chart.hash.clone());
         self.room.write().await.remove_setlist(index)?;
-        let active_hash = self
-            .room
-            .read()
-            .await
-            .snapshot
-            .chart
-            .as_ref()
-            .map(|chart| chart.hash.clone());
+        let current_active = active_chart_identity(&self.room.read().await.snapshot);
+        let active_hash = current_active.1.as_ref().map(|chart| chart.hash.clone());
         *self.selected_chart_path.write().await = if let Some(hash) = active_hash.as_ref() {
             self.chart_paths.read().await.get(hash).cloned()
         } else {
             None
         };
+        *self.selected_chart_package_path.write().await = if let Some(hash) = active_hash.as_ref() {
+            self.chart_package_paths.read().await.get(hash).cloned()
+        } else {
+            None
+        };
+        if current_active != previous_active {
+            self.clear_pending_transfer_offers().await;
+        }
         self.broadcast_room().await?;
         if active_hash != previous_hash {
             if active_hash.is_some() {
@@ -2911,6 +3777,17 @@ impl AppState {
         Ok(())
     }
 
+    async fn has_local_chart_package(&self, chart_hash: &str) -> bool {
+        let Some(selected) = self.selected_chart_package_path.read().await.clone() else {
+            return false;
+        };
+        self.chart_package_paths
+            .read()
+            .await
+            .get(chart_hash)
+            .is_some_and(|known| known == &selected)
+    }
+
     /// Checks known local paths and BBT-managed imports before presenting the
     /// transfer fallback. A hash is scanned once per lock revision so the
     /// 20 Hz room snapshot stream never causes repeated filesystem work. When
@@ -2924,11 +3801,21 @@ impl AppState {
         let Some(session_id) = self.local_session_id.read().await.clone() else {
             return;
         };
-        let needs_match = snapshot.participants.iter().any(|participant| {
-            participant.session_id == session_id
-                && participant.role != ParticipantRole::Spectator
-                && !participant.verified
-        });
+        let Some(local_participant) = snapshot
+            .participants
+            .iter()
+            .find(|participant| participant.session_id == session_id)
+        else {
+            return;
+        };
+        let is_commentator = local_participant.admitted
+            && local_participant.role == ParticipantRole::Spectator
+            && local_participant.commentator_access;
+        let needs_match = if is_commentator {
+            !chart.official && !self.has_local_chart_package(&chart.hash).await
+        } else {
+            local_participant.role != ParticipantRole::Spectator && !local_participant.verified
+        };
         if !needs_match {
             return;
         }
@@ -2938,11 +3825,17 @@ impl AppState {
         if !already_scanned {
             *self.last_auto_match_hash.write().await = Some(chart.hash.clone());
             let mut candidates = Vec::new();
-            if let Some(path) = self.chart_paths.read().await.get(&chart.hash).cloned() {
-                candidates.push(PathBuf::from(path));
+            if let Some(path) = self
+                .chart_package_paths
+                .read()
+                .await
+                .get(&chart.hash)
+                .cloned()
+            {
+                candidates.push(path);
             }
-            if let Some(path) = self.selected_chart_path.read().await.clone() {
-                candidates.push(PathBuf::from(path));
+            if let Some(path) = self.selected_chart_package_path.read().await.clone() {
+                candidates.push(path);
             }
             let cache = self.data_dir.join("chart-cache");
             if let Ok(entries) = std::fs::read_dir(&cache) {
@@ -2956,7 +3849,7 @@ impl AppState {
                 }
             }
             let expected = chart.hash.clone();
-            let hash_cache = self.data_dir.join("chart-hash-index");
+            let hash_cache = self.chart_hash_index_dir();
             let matched = tokio::task::spawn_blocking(move || {
                 candidates.into_iter().find(|candidate| {
                     crate::chart_hash::canonical_chart_hash_cached(candidate, &hash_cache)
@@ -2968,19 +3861,33 @@ impl AppState {
             .ok()
             .flatten();
             if let Some(path) = matched {
-                let text = path.to_string_lossy().into_owned();
-                *self.selected_chart_path.write().await = Some(text.clone());
+                let level_path = self
+                    .chart_paths
+                    .read()
+                    .await
+                    .get(&chart.hash)
+                    .cloned()
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                *self.selected_chart_path.write().await = Some(level_path.clone());
+                *self.selected_chart_package_path.write().await = Some(path.clone());
                 self.chart_paths
                     .write()
                     .await
-                    .insert(chart.hash.clone(), text);
-                self.network
-                    .broadcast(Envelope::new(
-                        "chart.status",
-                        0,
-                        json!({"verified":true,"reason":null}),
-                    ))
-                    .await;
+                    .insert(chart.hash.clone(), level_path);
+                self.chart_package_paths
+                    .write()
+                    .await
+                    .insert(chart.hash.clone(), path);
+                if !is_commentator {
+                    self.network
+                        .broadcast(Envelope::new(
+                            "chart.status",
+                            0,
+                            json!({"verified":true,"reason":null}),
+                        ))
+                        .await;
+                }
+                self.apply_broadcast_plan_locally().await;
                 let _ = self.events.send(Envelope::new(
                     "chart.verification",
                     0,
@@ -3058,7 +3965,7 @@ impl AppState {
         self.commentator_subscribers.write().await.clear();
         self.commentator_statuses.write().await.clear();
         *self.broadcast_plan.write().await = BroadcastPlan::empty();
-        self.pending_transfer_offers.write().await.clear();
+        self.clear_pending_transfer_offers().await;
         *self.pending_inbound_transfer_offer.write().await = None;
         self.trusted_transfer_rooms.write().await.clear();
         self.active_transfer_builds.write().await.clear();
@@ -3076,6 +3983,8 @@ impl AppState {
         *self.nat_method.write().await = None;
         *self.selected_chart_path.write().await = None;
         self.chart_paths.write().await.clear();
+        *self.selected_chart_package_path.write().await = None;
+        self.chart_package_paths.write().await.clear();
         let runtime_publication = self.publish_runtime_snapshot().await;
         room_publication?;
         runtime_publication
@@ -3371,7 +4280,7 @@ impl AppState {
         self.publish_runtime_snapshot().await
     }
 
-    async fn apply_broadcast_plan_locally(&self) {
+    pub(crate) async fn apply_broadcast_plan_locally(&self) {
         if !self.local_mirror_enabled.load(Ordering::Acquire) {
             return;
         }
@@ -3469,6 +4378,12 @@ impl AppState {
             .read()
             .await
             .clone()
+            .or_else(|| {
+                self.selected_chart_package_path
+                    .try_read()
+                    .ok()
+                    .and_then(|path| path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            })
             .unwrap_or_else(|| chart.package_name.clone());
         self.renderer
             .launch_slot(slot, &game, &profile, &chart_path, &chart.variant)
@@ -3500,6 +4415,12 @@ impl AppState {
             .read()
             .await
             .clone()
+            .or_else(|| {
+                self.selected_chart_package_path
+                    .try_read()
+                    .ok()
+                    .and_then(|path| path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            })
             .unwrap_or_else(|| chart.package_name.clone());
         self.renderer
             .launch_autoplay(&game, &profile, &chart_path, &chart.variant)
@@ -3677,7 +4598,7 @@ impl AppState {
         self.commentator_subscribers.write().await.clear();
         self.commentator_statuses.write().await.clear();
         *self.broadcast_plan.write().await = BroadcastPlan::empty();
-        self.pending_transfer_offers.write().await.clear();
+        self.clear_pending_transfer_offers().await;
         *self.pending_inbound_transfer_offer.write().await = None;
         self.trusted_transfer_rooms.write().await.clear();
         self.active_transfer_builds.write().await.clear();
@@ -3694,6 +4615,8 @@ impl AppState {
         *self.mapped_host_port.write().await = None;
         *self.selected_chart_path.write().await = None;
         self.chart_paths.write().await.clear();
+        *self.selected_chart_package_path.write().await = None;
+        self.chart_package_paths.write().await.clear();
         let room = RoomEngine::offline();
         *self.lobby.write().await = serde_json::to_value(&room.snapshot).unwrap_or_default();
         *self.room.write().await = room;

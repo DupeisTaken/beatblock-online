@@ -4,8 +4,30 @@ use crate::model::{
 };
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
+
+/// Computes the deterministic lock hash for a built-in Beatblock chart.
+/// Strict rooms bind the hash to the Beatblock build identity; mixed-build
+/// ("Same Build: Allow Any") rooms omit the build identity so participants on
+/// different builds can verify the same official chart and variant.
+pub fn official_chart_hash(
+    require_same_game_build: bool,
+    game_build: &str,
+    chart_id: &str,
+    variant: &str,
+) -> String {
+    if require_same_game_build {
+        hex::encode(Sha256::digest(format!(
+            "atom-map-v1\0{game_build}\0{chart_id}\0{variant}"
+        )))
+    } else {
+        hex::encode(Sha256::digest(format!(
+            "atom-map-any-build-v1\0{chart_id}\0{variant}"
+        )))
+    }
+}
 
 #[derive(Debug)]
 pub struct RoomEngine {
@@ -323,6 +345,21 @@ impl RoomEngine {
             bail!("Beatblock build matching can only change before a race");
         }
         self.snapshot.require_same_game_build = required;
+        if !required {
+            if let Some(chart) = self.snapshot.chart.as_mut().filter(|chart| chart.official) {
+                chart.hash = official_chart_hash(false, "", &chart.package_name, &chart.variant);
+            }
+            for entry in &mut self.snapshot.setlist {
+                if entry.chart.official {
+                    entry.chart.hash = official_chart_hash(
+                        false,
+                        "",
+                        &entry.chart.package_name,
+                        &entry.chart.variant,
+                    );
+                }
+            }
+        }
         self.touch();
         Ok(())
     }
@@ -427,10 +464,9 @@ impl RoomEngine {
                 .iter()
                 .position(|entry| entry.id == id)
         });
-        if let (RoomLifecycle::Results, Some(active)) = (
-            self.snapshot.lifecycle,
-            self.snapshot.current_setlist_index,
-        ) {
+        if let (RoomLifecycle::Results, Some(active)) =
+            (self.snapshot.lifecycle, self.snapshot.current_setlist_index)
+        {
             let has_remaining_uncompleted = self
                 .snapshot
                 .setlist
@@ -2424,7 +2460,10 @@ mod tests {
 
         // Launch grace period expires for late_player while host is still racing.
         assert!(room.expire_due_unstarted_runs(scheduled + 30_000));
-        assert_eq!(room.player(&late_player).unwrap().validity, RunValidity::Dnf);
+        assert_eq!(
+            room.player(&late_player).unwrap().validity,
+            RunValidity::Dnf
+        );
 
         // Late run.started / run.score_delta / run.invalid after finalization must not mutate state.
         room.start_run(&late_player, "late-1", 100).unwrap();
@@ -2447,11 +2486,15 @@ mod tests {
 
         // A casual retry after an unfinalized DNF must not clear DNF either.
         let (mut casual_room, casual_host) = scheduled_room(false);
-        casual_room.start_run(&casual_host, "attempt-1", 100).unwrap();
+        casual_room
+            .start_run(&casual_host, "attempt-1", 100)
+            .unwrap();
         casual_room
             .invalidate(&casual_host, "attempt-1", "Player quit".into(), true)
             .unwrap();
-        casual_room.start_run(&casual_host, "attempt-2", 100).unwrap();
+        casual_room
+            .start_run(&casual_host, "attempt-2", 100)
+            .unwrap();
         casual_room
             .ingest_score(
                 &casual_host,
@@ -2470,8 +2513,13 @@ mod tests {
     fn invalidate_preserves_existing_invalid_verdict_and_reason_on_quit() {
         let (mut room, host) = scheduled_room(true);
         room.start_run(&host, "comp-run", 100).unwrap();
-        room.invalidate(&host, "comp-run", "Paused during competitive run".into(), false)
-            .unwrap();
+        room.invalidate(
+            &host,
+            "comp-run",
+            "Paused during competitive run".into(),
+            false,
+        )
+        .unwrap();
         room.invalidate(&host, "comp-run", "Player quit the run".into(), true)
             .unwrap();
 

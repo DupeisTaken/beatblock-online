@@ -747,3 +747,270 @@ async fn host_can_set_native_room_modifiers_only_before_a_race() {
     assert_eq!(app.room.read().await.snapshot.modifiers, configured);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn custom_chart_selection_separates_physical_and_virtual_paths_and_uses_hash_index() {
+    let root = temporary("game-command-separate-paths");
+    let chart = root.join("Custom Levels").join("MyChart");
+    std::fs::create_dir_all(&chart).unwrap();
+    std::fs::write(chart.join("level.json"), b"custom chart").unwrap();
+    let app = state(root.clone(), &"f".repeat(64)).await;
+
+    let mut select = chart_command(
+        "room.chart_select_request",
+        chart.to_str().unwrap(),
+        "Hard",
+        10,
+    );
+    select.payload["levelPath"] = json!("Custom Levels/MyChart/");
+    game_commands::handle(&app, &select).await.unwrap();
+
+    assert_eq!(
+        app.selected_chart_path.read().await.as_deref(),
+        Some("Custom Levels/MyChart/")
+    );
+    assert_eq!(
+        app.selected_chart_package_path.read().await.as_deref(),
+        Some(chart.as_path())
+    );
+    assert!(root.join("chart-hash-index").is_dir());
+    assert!(
+        !root.join("chart-cache").exists()
+            || std::fs::read_dir(root.join("chart-cache"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn official_chart_verifies_across_different_builds_when_same_build_is_disabled() {
+    let root = temporary("official-mixed-build");
+    let host_app = state(root.join("host"), &"f".repeat(64)).await;
+    host_app.room.write().await.snapshot.require_same_game_build = false;
+    host_app.client.write().await["gameBuildId"] = json!("d40b7083");
+
+    let select = Envelope::new(
+        "room.official_chart_select",
+        1,
+        json!({
+            "chartId": "levels/tutorial/",
+            "songName": "Tutorial",
+            "variant": "Default",
+            "expectedMaxHits": 42
+        }),
+    );
+    game_commands::handle(&host_app, &select).await.unwrap();
+    let locked_snapshot = host_app.room.read().await.snapshot.clone();
+
+    let guest_app = AppState::new(
+        root.join("guest"),
+        "guest-token".into(),
+        CompanionConfig::default(),
+    )
+    .unwrap()
+    .0;
+    guest_app.room.write().await.snapshot = locked_snapshot;
+    *guest_app.local_session_id.write().await = Some("guest-1".into());
+    guest_app.client.write().await["gameBuildId"] = json!("abc12345");
+
+    let mut guest_events = guest_app.events.subscribe();
+    let verify = Envelope::new(
+        "room.official_chart_verify",
+        2,
+        json!({
+            "chartId": "levels/tutorial/",
+            "variant": "Default",
+            "expectedMaxHits": 42
+        }),
+    );
+    game_commands::handle(&guest_app, &verify).await.unwrap();
+    let verification = loop {
+        let event = guest_events.recv().await.unwrap();
+        if event.kind == "chart.verification" {
+            break event;
+        }
+    };
+    assert_eq!(verification.payload["verified"], true);
+
+    // Also test relaxing a strict room AFTER locking an official chart.
+    let strict_host = state(root.join("strict-host"), &"f".repeat(64)).await;
+    strict_host
+        .room
+        .write()
+        .await
+        .snapshot
+        .require_same_game_build = true;
+    strict_host.client.write().await["gameBuildId"] = json!("d40b7083");
+    game_commands::handle(&strict_host, &select).await.unwrap();
+
+    // Before relaxing, a guest on a different build does NOT match.
+    guest_app.room.write().await.snapshot = strict_host.room.read().await.snapshot.clone();
+    let mut guest_events = guest_app.events.subscribe();
+    game_commands::handle(&guest_app, &verify).await.unwrap();
+    let strict_verification = loop {
+        let event = guest_events.recv().await.unwrap();
+        if event.kind == "chart.verification" {
+            break event;
+        }
+    };
+    assert_eq!(strict_verification.payload["verified"], false);
+
+    // After host relaxes to Allow Any, the same guest verifies cleanly.
+    game_commands::handle(
+        &strict_host,
+        &Envelope::new("room.game_build_policy_set", 3, json!({"required": false})),
+    )
+    .await
+    .unwrap();
+    guest_app.room.write().await.snapshot = strict_host.room.read().await.snapshot.clone();
+    let mut guest_events = guest_app.events.subscribe();
+    game_commands::handle(&guest_app, &verify).await.unwrap();
+    let relaxed_verification = loop {
+        let event = guest_events.recv().await.unwrap();
+        if event.kind == "chart.verification" {
+            break event;
+        }
+    };
+    assert_eq!(relaxed_verification.payload["verified"], true);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn adding_first_setlist_chart_after_one_off_chart_verifies_host() {
+    let root = temporary("first-setlist-after-one-off");
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(first.join("level.json"), b"one-off chart").unwrap();
+    std::fs::write(second.join("level.json"), b"first setlist chart").unwrap();
+
+    let app = state(root.clone(), &"f".repeat(64)).await;
+    let host = app.room.read().await.snapshot.host_session_id.clone();
+
+    // 1) Select a one-off custom chart.
+    let one_off = chart_command(
+        "room.chart_select_request",
+        first.to_str().unwrap(),
+        "Hard",
+        10,
+    );
+    game_commands::handle(&app, &one_off).await.unwrap();
+    assert!(app.room.read().await.player(&host).unwrap().verified);
+
+    // 2) Add first setlist chart (replaces the one-off chart as active lock).
+    let mut first_setlist = chart_command(
+        "room.chart_select_request",
+        second.to_str().unwrap(),
+        "Hard",
+        10,
+    );
+    first_setlist.payload["appendToSetlist"] = json!(true);
+    first_setlist.payload["levelPath"] = json!("Custom Levels/Second/");
+    let mut events = app.events.subscribe();
+    game_commands::handle(&app, &first_setlist).await.unwrap();
+
+    let mut saw_verified = false;
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.kind == "chart.verification" && event.payload["verified"] == true {
+            saw_verified = true;
+        }
+        if event.kind == "control.ack" {
+            break;
+        }
+    }
+    assert!(saw_verified);
+    assert!(app.room.read().await.player(&host).unwrap().verified);
+    assert_eq!(
+        app.selected_chart_path.read().await.as_deref(),
+        Some("Custom Levels/Second/")
+    );
+    assert_eq!(
+        app.selected_chart_package_path.read().await.as_deref(),
+        Some(second.as_path())
+    );
+
+    // 3) Same check for official one-off -> first official setlist entry.
+    let official_one_off = Envelope::new(
+        "room.official_chart_select",
+        2,
+        json!({"chartId": "levels/a/", "variant": "Default", "expectedMaxHits": 12}),
+    );
+    game_commands::handle(&app, &official_one_off)
+        .await
+        .unwrap();
+    assert!(app.room.read().await.player(&host).unwrap().verified);
+
+    let official_setlist = Envelope::new(
+        "room.official_chart_select",
+        3,
+        json!({
+            "chartId": "levels/b/",
+            "variant": "Default",
+            "expectedMaxHits": 15,
+            "appendToSetlist": true
+        }),
+    );
+    game_commands::handle(&app, &official_setlist)
+        .await
+        .unwrap();
+    assert!(app.room.read().await.player(&host).unwrap().verified);
+    assert_eq!(
+        app.selected_chart_path.read().await.as_deref(),
+        Some("levels/b/")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn failed_lock_chart_does_not_corrupt_selected_chart_paths() {
+    let root = temporary("failed-lock-preserves-path");
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(first.join("level.json"), b"active chart").unwrap();
+    std::fs::write(second.join("level.json"), b"rejected chart").unwrap();
+
+    let app = state(root.clone(), &"f".repeat(64)).await;
+    let mut select_first = chart_command(
+        "room.chart_select_request",
+        first.to_str().unwrap(),
+        "Hard",
+        10,
+    );
+    select_first.payload["levelPath"] = json!("Custom Levels/First/");
+    game_commands::handle(&app, &select_first).await.unwrap();
+
+    // Enter Playing lifecycle so lock_chart fails validation.
+    app.room.write().await.snapshot.lifecycle = RoomLifecycle::Playing;
+    let mut select_second = chart_command(
+        "room.chart_select_request",
+        second.to_str().unwrap(),
+        "Hard",
+        10,
+    );
+    select_second.payload["levelPath"] = json!("Custom Levels/Second/");
+    select_second.request_id = Some("req-playing-reject".into());
+    let mut events = app.events.subscribe();
+    game_commands::handle(&app, &select_second).await.unwrap();
+    let error = loop {
+        let event = events.recv().await.unwrap();
+        if event.kind == "control.error" {
+            break event;
+        }
+    };
+    assert_eq!(error.payload["requestId"], "req-playing-reject");
+    assert_eq!(
+        app.selected_chart_path.read().await.as_deref(),
+        Some("Custom Levels/First/")
+    );
+    assert_eq!(
+        app.selected_chart_package_path.read().await.as_deref(),
+        Some(first.as_path())
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

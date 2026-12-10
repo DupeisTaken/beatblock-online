@@ -382,7 +382,7 @@ pub struct Participant {
     pub commentator_access: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartLock {
     pub hash: String,

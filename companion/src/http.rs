@@ -254,7 +254,7 @@ async fn chart_hash(
     Json(request): Json<ChartHashRequest>,
 ) -> Result<Json<crate::chart_hash::ChartHash>, StatusCode> {
     authorized(&state, bearer_token(&headers))?;
-    canonical_chart_hash_cached(request.path, state.data_dir.join("chart-cache"))
+    canonical_chart_hash_cached(request.path, state.chart_hash_index_dir())
         .map(Json)
         .map_err(|error| {
             tracing::warn!(%error, "chart hashing failed");

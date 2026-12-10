@@ -148,7 +148,9 @@ fn write_bmp(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     file.write_all(&header)?;
     // Windows BMP rows are bottom-up and use BGRA byte order.
     for row in (0..height as usize).rev() {
-        for pixel in rgba[row * width as usize * 4..(row + 1) * width as usize * 4].chunks_exact(4)
+        for pixel in rgba[row * width as usize * 4..(row + 1) * width as usize * 4]
+            .as_chunks::<4>()
+            .0
         {
             file.write_all(&[pixel[2], pixel[1], pixel[0], pixel[3]])?;
         }
@@ -260,7 +262,7 @@ fn main() -> Result<()> {
     let mut luma_sq_sum = 0f64;
     let mut tile_min = [255f64; 32];
     let mut tile_max = [0f64; 32];
-    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let luma = 0.2126 * pixel[0] as f64 + 0.7152 * pixel[1] as f64 + 0.0722 * pixel[2] as f64;
         luma_sum += luma;
         luma_sq_sum += luma * luma;

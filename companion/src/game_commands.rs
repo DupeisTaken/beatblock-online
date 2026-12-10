@@ -1,14 +1,14 @@
 use crate::{
-    app_state::{AppState, HostRoomOptions},
+    app_state::{active_chart_identity, AppState, ChartLocation, HostRoomOptions},
     chart_hash::canonical_chart_hash_cached,
     model::{
         ChartLock, ChartTransferMode, Envelope, ParticipantRole, RendererRequest, RoomModifiers,
     },
+    room::official_chart_hash,
 };
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 pub async fn handle(state: &AppState, message: &Envelope) -> Result<bool> {
     if !is_control_command(&message.kind) {
@@ -559,14 +559,13 @@ async fn official_chart(state: &AppState, message: &Envelope) -> Result<()> {
         .get("variant")
         .and_then(Value::as_str)
         .unwrap_or("Default");
+    let require_same_game_build = state.room.read().await.snapshot.require_same_game_build;
     let client = state.client.read().await;
     let game_build = client
         .get("gameBuildId")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let hash = hex::encode(Sha256::digest(format!(
-        "atom-map-v1\0{game_build}\0{chart_id}\0{variant}"
-    )));
+    let hash = official_chart_hash(require_same_game_build, game_build, chart_id, variant);
     drop(client);
     let selecting = message.kind.ends_with("select");
     let expected_max_hits = message
@@ -580,11 +579,10 @@ async fn official_chart(state: &AppState, message: &Envelope) -> Result<()> {
         .get("appendToSetlist")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let had_active_chart = state.room.read().await.snapshot.chart.is_some();
+    let previous_active = active_chart_identity(&state.room.read().await.snapshot);
     if selecting {
-        *state.selected_chart_path.write().await = Some(chart_id.to_owned());
         state
-            .lock_chart(
+            .lock_chart_with_location(
                 ChartLock {
                     hash: hash.clone(),
                     package_name: chart_id.to_owned(),
@@ -600,13 +598,20 @@ async fn official_chart(state: &AppState, message: &Envelope) -> Result<()> {
                     transfer_mode: ChartTransferMode::VerifyOnly,
                 },
                 append,
+                Some(ChartLocation {
+                    package_path: None,
+                    level_path: Some(chart_id.to_owned()),
+                }),
             )
             .await?;
     }
+    let current_active = active_chart_identity(&state.room.read().await.snapshot);
     // Appending a later setlist entry must not replace or invalidate the
-    // host's currently selected chart. It becomes verifiable only after the
-    // host advances the setlist and that entry becomes active.
-    if selecting && append && had_active_chart {
+    // host's currently selected chart. Only skip verification when the active
+    // chart and setlist entry did not change (for example, adding a first
+    // setlist entry after a one-off chart replaces the active lock and resets
+    // verification, so it MUST still verify the host).
+    if selecting && append && previous_active.1.is_some() && current_active == previous_active {
         return Ok(());
     }
     let expected = state.room.read().await.snapshot.chart.clone();
@@ -618,6 +623,16 @@ async fn official_chart(state: &AppState, message: &Envelope) -> Result<()> {
         "Freeplay",
     );
     let verified = reason.is_none();
+    if verified {
+        *state.selected_chart_path.write().await = Some(chart_id.to_owned());
+        *state.selected_chart_package_path.write().await = None;
+        state
+            .chart_paths
+            .write()
+            .await
+            .insert(hash.clone(), chart_id.to_owned());
+        state.apply_broadcast_plan_locally().await;
+    }
     state.set_local_verified(verified, reason.clone()).await?;
     publish(state, "chart.verification", json!({"verified":verified,"hash":hash,"official":true,"chartId":chart_id,"variant":variant,"reason":reason})).await;
     Ok(())
@@ -625,7 +640,8 @@ async fn official_chart(state: &AppState, message: &Envelope) -> Result<()> {
 
 async fn chart(state: &AppState, message: &Envelope) -> Result<()> {
     let path = required(&message.payload, "path")?;
-    let result = canonical_chart_hash_cached(path, state.data_dir.join("chart-cache"))?;
+    let package_path = PathBuf::from(path);
+    let result = canonical_chart_hash_cached(&package_path, state.chart_hash_index_dir())?;
     let selecting = message.kind.ends_with("chart_select_request");
     let variant = message
         .payload
@@ -644,16 +660,15 @@ async fn chart(state: &AppState, message: &Envelope) -> Result<()> {
         .get("appendToSetlist")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let had_active_chart = state.room.read().await.snapshot.chart.is_some();
+    let local_level_path = message
+        .payload
+        .get("levelPath")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(path)
+        .to_owned();
+    let previous_active = active_chart_identity(&state.room.read().await.snapshot);
     if selecting {
-        *state.selected_chart_path.write().await = Some(
-            message
-                .payload
-                .get("levelPath")
-                .and_then(Value::as_str)
-                .unwrap_or(path)
-                .to_owned(),
-        );
         let official = message
             .payload
             .get("official")
@@ -678,9 +693,19 @@ async fn chart(state: &AppState, message: &Envelope) -> Result<()> {
                 ChartTransferMode::VerifyOnly
             },
         };
-        state.lock_chart(chart, append).await?;
+        state
+            .lock_chart_with_location(
+                chart,
+                append,
+                Some(ChartLocation {
+                    package_path: Some(package_path.clone()),
+                    level_path: Some(local_level_path.clone()),
+                }),
+            )
+            .await?;
     }
-    if selecting && append && had_active_chart {
+    let current_active = active_chart_identity(&state.room.read().await.snapshot);
+    if selecting && append && previous_active.1.is_some() && current_active == previous_active {
         return Ok(());
     }
     // Read the lock after a host selection. The previous implementation kept
@@ -696,18 +721,19 @@ async fn chart(state: &AppState, message: &Envelope) -> Result<()> {
     );
     let verified = reason.is_none();
     if verified {
-        let local_path = message
-            .payload
-            .get("levelPath")
-            .and_then(Value::as_str)
-            .unwrap_or(path)
-            .to_owned();
-        *state.selected_chart_path.write().await = Some(local_path.clone());
+        *state.selected_chart_path.write().await = Some(local_level_path.clone());
+        *state.selected_chart_package_path.write().await = Some(package_path.clone());
         state
             .chart_paths
             .write()
             .await
-            .insert(result.hash.clone(), local_path);
+            .insert(result.hash.clone(), local_level_path);
+        state
+            .chart_package_paths
+            .write()
+            .await
+            .insert(result.hash.clone(), package_path);
+        state.apply_broadcast_plan_locally().await;
     }
     state.set_local_verified(verified, reason.clone()).await?;
     publish(

@@ -100,6 +100,11 @@ fn main() -> Result<()> {
         Duration::from_secs(30 * 86_400),
         128 * 1024 * 1024,
     );
+    prune_managed_files(
+        &data_dir.join("chart-hash-index"),
+        Duration::from_secs(30 * 86_400),
+        128 * 1024 * 1024,
+    );
     let file_appender = tracing_appender::rolling::daily(data_dir.join("logs"), "runtime.log");
     // The upstream default reserves room for 128,000 log lines, which is
     // disproportionate for a two-worker hidden runtime. Lossy diagnostics are
