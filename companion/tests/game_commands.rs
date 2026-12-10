@@ -74,7 +74,9 @@ async fn game_chart_command_returns_a_positive_verification_to_lua() {
     };
     assert_eq!(response.kind, "chart.verification");
     assert_eq!(response.payload["verified"], true);
+    assert_eq!(response.payload["path"], chart.to_str().unwrap());
     assert_eq!(response.payload["levelPath"], "Custom Levels/Test/");
+    assert_eq!(response.payload["expectedMaxHits"], 1);
     let _ = std::fs::remove_dir_all(root);
 }
 

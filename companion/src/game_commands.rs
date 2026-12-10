@@ -775,8 +775,10 @@ async fn chart(state: &AppState, message: &Envelope) -> Result<()> {
         json!({
             "verified": verified,
             "hash": result.hash,
+            "path": path,
             "levelPath": message.payload.get("levelPath"),
             "variant": variant,
+            "expectedMaxHits": expected_max_hits,
             "reason": reason,
         }),
     )

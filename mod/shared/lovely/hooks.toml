@@ -72,7 +72,10 @@ times = 1
 target = "main.lua"
 pattern = "prof.pop(\"entityman update\")"
 position = "after"
-payload = "end"
+# Keep Online IPC heartbeats and inbound draining active in SongSelect, Results,
+# and other non-Game/Online states so picking a chart or viewing results past 6s
+# cannot trigger a false runtime heartbeat timeout.
+payload = "end; if BBT and BBT.sessionActive and (not cs or (cs.name ~= 'Game' and cs.name ~= 'Online')) then BBT.update(love and love.timer and love.timer.getDelta and love.timer.getDelta() or 0) end"
 match_indent = true
 times = 1
 
@@ -238,16 +241,18 @@ payload = '''
 -- none is supplied. Register the label for the active language and load the
 -- mod-owned globe with its Beatblock sublabel; fallback keeps the menu usable
 -- if an installation is incomplete.
-loc.json.bbtOnline = loc.json.bbtOnline or {}
-loc.json.bbtOnline[loc.lang] = 'Online'
-sprites.menu.bbtOnline = (BBT and BBT.assetImage and BBT.assetImage('assets/online.png')) or sprites.menu.fallback
-self.mainMenu:addOption('bbtOnline', function()
-  local bbtMenuMusicManager = self.menuMusicManager
-  cs = bs.load('Online')
-  bbtMenuMusicManager:clearOnBeatHooks()
-  self:leave()
-  cs.menuMusicManager = bbtMenuMusicManager
-  cs:init()
-end, 51, nil, sprites.menu.bbtOnline)
+if BBT and not BBT.disabled then
+  loc.json.bbtOnline = loc.json.bbtOnline or {}
+  loc.json.bbtOnline[loc.lang] = 'Online'
+  sprites.menu.bbtOnline = (BBT and BBT.assetImage and BBT.assetImage('assets/online.png')) or sprites.menu.fallback
+  self.mainMenu:addOption('bbtOnline', function()
+    local bbtMenuMusicManager = self.menuMusicManager
+    cs = bs.load('Online')
+    bbtMenuMusicManager:clearOnBeatHooks()
+    self:leave()
+    cs.menuMusicManager = bbtMenuMusicManager
+    cs:init()
+  end, 51, nil, sprites.menu.bbtOnline)
+end
 '''
 match_indent = true

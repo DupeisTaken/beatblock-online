@@ -152,7 +152,7 @@ local function openForm(self,mode,spectator)
     kind='form', mode=mode, spectator=spectator==true,
     title=mode=='host' and 'HOST ROOM' or (spectator and 'JOIN AS SPECTATOR' or 'JOIN AS PLAYER'),
     values={
-      displayName=tostring(BBT.context and BBT.context.playerName or 'Player'),
+      displayName=tostring((BBT.context and BBT.context.playerName) or settings.displayName or 'Player'),
       name='Beatblock Room', address=tostring(settings.hostAddress or '127.0.0.1'),
       port=tostring(settings.hostPort or 32145), password='', hostParticipating=true,
       validityChecksEnabled=true, requireSameGameBuild=true, autoRequestChartTransfers=false,
@@ -262,10 +262,11 @@ local function submitForm(self)
   if not port or port<1 or port>65535 or port%1~=0 then modal.error='UDP PORT MUST BE 1-65535'; return end
   if missing(values.password) then modal.error='PASSWORD IS REQUIRED'; return end
   modal.error=nil
+  local displayName=tostring(values.displayName):match('^%s*(.-)%s*$') or tostring(values.displayName)
   local requestId
   if modal.mode=='host' then
     requestId=BBT.command('room.host_request',{
-      displayName=values.displayName,name=values.name,password=values.password,
+      displayName=displayName,name=values.name,password=values.password,
       port=port,hostApproval=true,allowChartTransfers=true,
       autoRequestChartTransfers=values.autoRequestChartTransfers==true,
       hostParticipating=values.hostParticipating~=false,
@@ -274,11 +275,14 @@ local function submitForm(self)
     })
   else
     requestId=BBT.command('room.join_request',{
-      displayName=values.displayName,address=values.address..':'..values.port,
+      displayName=displayName,address=values.address..':'..values.port,
       password=values.password,spectator=modal.spectator,
     })
   end
-  if requestId then closeModal(self)
+  if requestId then
+    BBT.context=BBT.context or {}
+    BBT.context.playerName=displayName
+    closeModal(self)
   else modal.error=bounded(BBT.lastError or 'ONLINE ACTION COULD NOT START',48) end
 end
 
@@ -1207,14 +1211,18 @@ end
 local function continueAdvancedChart(self)
   local requestId=self.advanceRequestId
   if not requestId or BBT.pendingRequestId==requestId then return false end
-  self.advanceRequestId=nil
-  if BBT.lastCompletedRequestId~=requestId then
-    self.advancePreviousHash=nil
-    return false
-  end
   local room=currentRoom()
   local changed=room and room.chart and room.chart.hash~=self.advancePreviousHash
+  local completed=BBT.lastCompletedRequestId==requestId
+  -- Disconnect recovery clears the local pending ID before the replacement
+  -- room snapshot necessarily arrives. Preserve this continuation until either
+  -- the ACK or an authoritative chart change proves the advance completed.
+  if not completed and not changed then return false end
+  self.advanceRequestId=nil
   self.advancePreviousHash=nil
+  -- A reconnect may lose the control ACK after the runtime already advanced
+  -- the set. The changed authoritative room chart is equivalent completion
+  -- evidence; requiring only lastCompletedRequestId leaves verification closed.
   local me=BBT.currentPlayer()
   if not changed or not isHost() or not me or me.role=='spectator' then return false end
   -- Future setlist entries are chosen when the set is built, but the active
@@ -1299,6 +1307,9 @@ return function()
     -- Game/Results retain the enforced view long enough for native judgement
     -- and result labeling; returning to Online restores the player's own save.
     if BBT.restoreRoomModifiers then BBT.restoreRoomModifiers() end
+    if BBT.resetChartLaunchState then BBT.resetChartLaunchState() end
+    BBT.launching=false
+    BBT.wasRunReady=false
     applyBeatblockPalette(false)
     applyBeatblockMenuFont()
     local initialWorkspace=options.workspace

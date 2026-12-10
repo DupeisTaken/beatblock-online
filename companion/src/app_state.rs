@@ -2074,6 +2074,125 @@ mod tests {
         assert_eq!(state.connection_status.read().await.as_str(), "offline");
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn transfer_complete_includes_resolved_cache_path_and_chart_metadata() {
+        let root = temporary("transfer-complete-payload");
+        let source = root.join("source-chart");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("manifest.json"), b"transfer chart").unwrap();
+        let archive = root.join("incoming.zip");
+        crate::transfer::archive_chart_directory(&source, &archive).unwrap();
+        let offer = crate::transfer::inspect_offer(&archive, "room host").unwrap();
+        let canonical = crate::chart_hash::canonical_chart_hash(&source).unwrap();
+
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room = RoomEngine::host(
+            "Transfer".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let guest = room.request_join("Guest", ParticipantRole::Player).unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: canonical.hash.clone(),
+                package_name: "source-chart".into(),
+                song_name: "Signal".into(),
+                variant: "Expert".into(),
+                expected_max_hits: 420,
+                official: false,
+                transfer_mode: ChartTransferMode::HostTransfer,
+            },
+            false,
+        )
+        .unwrap();
+        *state.room.write().await = room;
+        *state.local_session_id.write().await = Some(guest);
+        let mut events = state.events.subscribe();
+
+        let header = ChartTransferHeader {
+            request_id: "req-transfer-1".into(),
+            name: offer.name,
+            size: offer.size,
+            archive_sha256: offer.sha256,
+            chart_hash: canonical.hash.clone(),
+            contains_executable_content: false,
+        };
+        state
+            .install_received_chart_transfer(header, archive, false)
+            .await
+            .unwrap();
+
+        let event = loop {
+            let candidate = events.recv().await.unwrap();
+            if candidate.kind == "chart.transfer_complete" {
+                break candidate;
+            }
+        };
+        assert_eq!(event.payload["requestId"], "req-transfer-1");
+        assert_eq!(event.payload["chartHash"], canonical.hash);
+        assert_eq!(event.payload["variant"], "Expert");
+        assert_eq!(event.payload["expectedMaxHits"], 420);
+        assert_eq!(event.payload["songName"], "Signal");
+        let installed = PathBuf::from(event.payload["path"].as_str().unwrap());
+        assert!(installed.is_dir());
+        assert!(installed.starts_with(root.join("chart-cache")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn auto_match_verification_includes_resolved_path_and_chart_metadata() {
+        let root = temporary("auto-match-payload");
+        let cached = root.join("chart-cache").join("cached-chart");
+        std::fs::create_dir_all(&cached).unwrap();
+        std::fs::write(cached.join("manifest.json"), b"cached chart").unwrap();
+        let canonical = crate::chart_hash::canonical_chart_hash(&cached).unwrap();
+        let hash_marker = format!("{}\n", canonical.hash);
+        std::fs::write(cached.join(".bbt-chart-hash"), hash_marker).unwrap();
+
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let mut room = RoomEngine::host(
+            "AutoMatch".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let guest = room.request_join("Guest", ParticipantRole::Player).unwrap();
+        room.lock_chart(
+            ChartLock {
+                hash: canonical.hash.clone(),
+                package_name: "cached-chart".into(),
+                song_name: "Cached Signal".into(),
+                variant: "Hard".into(),
+                expected_max_hits: 315,
+                official: false,
+                transfer_mode: ChartTransferMode::HostTransfer,
+            },
+            false,
+        )
+        .unwrap();
+        *state.room.write().await = room;
+        *state.local_session_id.write().await = Some(guest);
+        let mut events = state.events.subscribe();
+
+        state.try_auto_match_locked_chart().await;
+
+        let event = loop {
+            let candidate = events.recv().await.unwrap();
+            if candidate.kind == "chart.verification" {
+                break candidate;
+            }
+        };
+        assert_eq!(event.payload["verified"], true);
+        assert_eq!(event.payload["automatic"], true);
+        assert_eq!(event.payload["hash"], canonical.hash);
+        assert_eq!(event.payload["path"], cached.to_string_lossy().into_owned());
+        assert_eq!(event.payload["variant"], "Hard");
+        assert_eq!(event.payload["expectedMaxHits"], 315);
+        assert_eq!(event.payload["songName"], "Cached Signal");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[derive(Clone)]
@@ -3249,7 +3368,7 @@ impl AppState {
         self.chart_paths
             .write()
             .await
-            .insert(header.chart_hash.clone(), installed_text);
+            .insert(header.chart_hash.clone(), installed_text.clone());
         self.chart_package_paths
             .write()
             .await
@@ -3259,7 +3378,15 @@ impl AppState {
         let _ = self.events.send(Envelope::new(
             "chart.transfer_complete",
             0,
-            json!({"requestId":header.request_id,"chartHash":header.chart_hash}),
+            json!({
+                "requestId": header.request_id,
+                "chartHash": header.chart_hash,
+                "path": installed_text,
+                "levelPath": Value::Null,
+                "variant": expected.variant,
+                "expectedMaxHits": expected.expected_max_hits,
+                "songName": expected.song_name
+            }),
         ));
         Ok(())
     }
@@ -4176,13 +4303,12 @@ impl AppState {
             .ok()
             .flatten();
             if let Some(path) = matched {
-                let level_path = self
-                    .chart_paths
-                    .read()
-                    .await
-                    .get(&chart.hash)
-                    .cloned()
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let path_text = path.to_string_lossy().into_owned();
+                let known_level_path = self.chart_paths.read().await.get(&chart.hash).cloned();
+                let level_path = known_level_path
+                    .clone()
+                    .unwrap_or_else(|| path_text.clone());
+                let reported_level_path = known_level_path.filter(|value| value != &path_text);
                 *self.selected_chart_path.write().await = Some(level_path.clone());
                 *self.selected_chart_package_path.write().await = Some(path.clone());
                 self.chart_paths
@@ -4206,7 +4332,17 @@ impl AppState {
                 let _ = self.events.send(Envelope::new(
                     "chart.verification",
                     0,
-                    json!({"verified":true,"hash":chart.hash,"automatic":true}),
+                    json!({
+                        "verified": true,
+                        "hash": chart.hash,
+                        "path": path_text,
+                        "levelPath": reported_level_path,
+                        "variant": chart.variant,
+                        "expectedMaxHits": chart.expected_max_hits,
+                        "songName": chart.song_name,
+                        "official": chart.official,
+                        "automatic": true
+                    }),
                 ));
                 return;
             }

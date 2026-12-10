@@ -158,7 +158,15 @@ function Dashboard.primary(context)
   local chartVerified = context.chartVerified == true
   -- A participant-level result is authoritative even when it is explicitly
   -- false; this prevents a stale convenience flag from hiding a mismatch.
-  if me and me.verified ~= nil then chartVerified = me.verified == true end
+  -- An explicit local false also blocks READY when no launchable local chart
+  -- has been mounted yet.
+  if me and me.verified ~= nil then
+    if context.chartVerified == false then
+      chartVerified = false
+    else
+      chartVerified = me.verified == true
+    end
+  end
 
   if phase == 'runtime_starting' then
     return action('wait_runtime','STARTING ONLINE','Preparing room and broadcast services.','yellow',false)
