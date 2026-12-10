@@ -107,6 +107,9 @@ selectedEntry,selectedIndex=Dashboard.selectedSetlistEntry(entries,'three',1)
 assert(selectedEntry.id=='three' and selectedIndex==2)
 selectedEntry,selectedIndex=Dashboard.selectedSetlistEntry(entries,'missing',3)
 assert(selectedEntry.id=='two' and selectedIndex==3)
+local freshEntries={{id='a',chart=chart,completed=false},{id='b',chart=chart,completed=false}}
+assert(Dashboard.setlistEntryState(freshEntries,1,nil,'forming')=='NEXT')
+assert(Dashboard.setlistEntryState(freshEntries,2,nil,'forming')=='QUEUED')
 assert(Dashboard.setlistEntryState(entries,1,1,'chart_locked')=='DONE')
 assert(Dashboard.setlistEntryState(entries,2,1,'chart_locked')=='NOW')
 assert(Dashboard.setlistEntryState(entries,3,1,'chart_locked')=='NEXT')
@@ -114,12 +117,22 @@ entries[#entries+1]={id='four',chart=chart,completed=false}
 assert(Dashboard.setlistEntryState(entries,4,1,'chart_locked')=='QUEUED')
 
 assert(Dashboard.score(host,'ready').rank==nil)
+local pendingScore=Dashboard.score(host,'playing')
+assert(pendingScore.rank=='—' and pendingScore.accuracy=='—')
+pending.validity='valid'
+local unadmittedScore=Dashboard.score(pending,'playing')
+assert(unadmittedScore.rank=='—' and unadmittedScore.accuracy=='—')
+pending.validity='pending'
+host.validity='valid'
 local liveScore=Dashboard.score(host,'playing')
 assert(liveScore.rank=='—' and liveScore.accuracy=='99.25%')
 host.rank=1
 assert(Dashboard.score(host,'results').rank=='#1')
 host.validity='dnf'
 assert(Dashboard.score(host,'results').rank=='DNF')
+assert(Dashboard.participantStatus(ready,false)=='WAITING')
+assert(Dashboard.participantStatus(ready,true)=='READY')
+assert(Dashboard.primary({runtimeReady=true,reconnecting=true,room=lobby('ready',chart,{host}),me=host,isHost=true}).id=='reconnecting')
 spectator.commentatorAccess=true
 local allowed,authority=Dashboard.canBroadcast({me=spectator,isHost=false})
 assert(allowed and authority=='commentator')

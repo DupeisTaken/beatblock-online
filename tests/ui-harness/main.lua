@@ -187,8 +187,13 @@ local Dashboard=require('bbt.dashboard_model')
 local online=require('bbt.online_state')()
 local function reset()
   BBT.lastLobby=roomFixture; BBT.context.sessionId='host-1'; BBT.context.lobbyId='visual-room'
-  BBT.companionConnected=true; BBT.runtimeStarting=false; BBT.lastError=nil; BBT.chartTransfer=nil
+  BBT.companionConnected=true; BBT.runtimeStarting=false; BBT.connectionStatus='hosting'
+  BBT.lastError=nil; BBT.chartTransfer=nil; BBT.broadcastPlan=nil
+  for index,slot in ipairs(baseRenderers) do
+    slot.lastError=nil; slot.active=index<3; slot.featured=index==1; slot.healthy=index==1
+  end
   BBT.renderers=baseRenderers; BBT.mirrorEnabled=false
+  BBT.history={{name='Friday Finals',status='CLOSED'},{name='Practice Room',status='SET COMPLETE'}}
   BBT.commandLog={}; BBT.pendingRequestId=nil; BBT.lastCompletedRequestId=nil
   BBT.selectorLog={}; BBT.chartVerified=true
   BBT.settings.hudEnabled=true; BBT.settings.rendererDesktopMute=true
@@ -197,15 +202,20 @@ local function reset()
   roomFixture.modifiers={rate=1.0,vfx='full',taps='default',sides='default',barelies='default',restartOn='none'}
   roomFixture.chart=chart; roomFixture.setlist=setlistOf(3); roomFixture.currentSetlistIndex=0
   for _,participant in ipairs(participants) do
+    participant.connected=true
     participant.validity=participant.admitted and 'valid' or 'pending'
     participant.invalidReason=nil
   end
   participants[1].role='host'; participants[1].ready=true; participants[1].verified=true
+  participants[4].role='player'; participants[5].role='player'
   roomFixture.lifecycle='ready'; participants[3].verified=true; participants[3].ready=true
   online.workspace='room'; online.rosterFilter='all'; online.selectedSessionId='host-1'
   online.modal=nil; online.broadcastAdvanced=false; online.broadcastSlot='A'; online.broadcastDraft=nil
   online.setlistSelection=1; online.selectedSetlistEntryId=nil; online.setlistOffset=0
-  online.advanceRequestId=nil; online.advancePreviousHash=nil; online.focusId='session_primary'
+  online.rosterOffset=0; online.historyOffset=0; online.lastMouseX=nil; online.lastMouseY=nil
+  online.advanceRequestId=nil; online.advancePreviousHash=nil
+  online.advancePreviousVariant=nil; online.advancePreviousIndex=nil
+  online.focusId='session_primary'
 end
 local scenarios={
   {'connect',function() reset(); BBT.lastLobby=nil; BBT.context.lobbyId='offline' end},
@@ -221,7 +231,7 @@ local scenarios={
   {'pending-admission',function() reset(); online.rosterFilter='pending'; online.selectedSessionId='request-1' end},
   {'participant-inspector',function() reset(); online.selectedSessionId='caster-1' end},
   {'mismatch',function() reset(); BBT.context.sessionId='player-2'; participants[3].verified=false; participants[3].ready=false; online.selectedSessionId='player-2' end},
-  {'transfer-offer',function() reset(); BBT.context.sessionId='player-2'; participants[3].verified=false; online.selectedSessionId='player-2'; BBT.chartTransfer={state='offer'} end},
+  {'transfer-offer',function() reset(); BBT.context.sessionId='player-2'; participants[3].verified=false; online.selectedSessionId='player-2'; BBT.chartTransfer={state='offer',requestId='offer-1',name='signal.zip',size=4404019,containsExecutableContent=false} end},
   {'transfer-progress',function() reset(); BBT.context.sessionId='player-2'; participants[3].verified=false; online.selectedSessionId='player-2'; BBT.chartTransfer={state='progress',percent=63} end},
   {'consent-warning',function() reset(); BBT.context.sessionId='player-2'; online.modal={kind='confirm',title='SCRIPT CONTENT',message='This package contains Lua or executable content and requires separate explicit confirmation.',label='ACCEPT',run=function() end} end},
   {'live-results',function() reset(); roomFixture.lifecycle='results'; participants[4].validity='dnf'; participants[5].validity='invalid'; participants[5].invalidReason='Missing ordered score event 27'; online.selectedSessionId='player-4' end},
@@ -311,6 +321,7 @@ local scenarios={
   {'spectator',function() reset(); BBT.context.sessionId='viewer-1'; online.selectedSessionId='viewer-1' end},
   {'commentator-disabled',function() reset(); BBT.context.sessionId='caster-1'; online.workspace='broadcast'; online.selectedSessionId='player-2' end},
   {'commentator-enabled',function() reset(); BBT.context.sessionId='caster-1'; online.workspace='broadcast'; online.selectedSessionId='player-2'; BBT.mirrorEnabled=true end},
+  {'spectator-invalid-inspector',function() reset(); roomFixture.lifecycle='results'; participants[5].role='spectator'; participants[5].validity='invalid'; participants[5].invalidReason='Missing ordered score event 27'; online.selectedSessionId='player-4' end},
 }
 
 local scenarioIndex=0
@@ -472,6 +483,7 @@ function love.load()
   reset(); online.workspace='settings'
   activate('settings_build_policy')
   assert(online.modal and online.modal.kind=='confirm','Allowing mixed Beatblock builds must explain the integrity tradeoff')
+  assert(online.modal.message:find('new room',1,true),'Allowing mixed Beatblock builds must warn that restoring strict matching requires a new room')
   activate('modal_confirm')
   assert(BBT.commandLog[1].kind=='room.game_build_policy_set','Settings must use the dedicated build-policy command')
   assert(BBT.commandLog[1].payload.required==false,'Settings must relax build matching explicitly')
@@ -481,10 +493,9 @@ function love.load()
   assert(BBT.commandLog[1].kind=='room.validity_checks_set' and BBT.commandLog[1].payload.enabled==true,'Settings must re-enable checks without a destructive confirmation')
 
   reset(); online.workspace='settings'; roomFixture.requireSameGameBuild=false
-  activate('settings_build_policy')
-  assert(BBT.commandLog[1].kind=='room.game_build_policy_set'
-    and BBT.commandLog[1].payload.required==true,
-    'Settings Build state control must restore exact matching without a destructive confirmation')
+  online:drawState()
+  assert(not optionalControl('settings_build_policy'),
+    'Settings Build: Any must stay disabled because restoring strict matching requires a new room')
 
   reset(); online.workspace='settings'; roomFixture.lifecycle='playing'; online:drawState()
   for _,id in ipairs({'settings_validity','settings_build_policy','settings_transfer_policy'}) do
@@ -522,8 +533,8 @@ function love.load()
   reset(); roomFixture.lifecycle='results'
   -- Select from the sorted roster, not the insertion-order fixture: pending
   -- requests and host-first ordering deliberately move entries between pages.
-  local orderedParticipants=Dashboard.visibleParticipants({room=roomFixture},'all')
-  local offPageParticipant=orderedParticipants[#orderedParticipants]
+  local orderedPlayers=Dashboard.visibleParticipants({room=roomFixture},'players')
+  local offPageParticipant=orderedPlayers[#orderedPlayers]
   offPageParticipant.validity='invalid'; offPageParticipant.invalidReason=nil
   online.selectedSessionId=offPageParticipant.sessionId
   activate('participant_run_details')
@@ -557,14 +568,23 @@ function love.load()
     online.selectedSetlistEntryId='set-1'; online.setlistSelection=1; online:drawState()
     assert(not optionalControl('setlist_down'),
       lifecycle..' must not move the active chart into the future queue')
+    assert(not optionalControl('setlist_remove'),
+      lifecycle..' must not remove the active chart')
     online.selectedSetlistEntryId='set-2'; online.setlistSelection=2; online:drawState()
     assert(not optionalControl('setlist_up'),
       lifecycle..' must not move a future chart across the active boundary')
     assert(optionalControl('setlist_down'),
       lifecycle..' must still allow reordering entirely within the future queue')
+    assert(optionalControl('setlist_remove'),
+      lifecycle..' must still allow removing future entries')
   end
   assertActiveSetlistBoundary('chart_locked')
   assertActiveSetlistBoundary('ready')
+
+  reset(); roomFixture.setlist[1].completed=true; roomFixture.currentSetlistIndex=1
+  online.workspace='setlist'; online.selectedSetlistEntryId='set-1'; online.setlistSelection=1
+  online:drawState()
+  assert(not optionalControl('setlist_remove'),'Completed setlist entries must not be removable')
 
   reset(); online.workspace='setlist'; online.selectedSetlistEntryId='set-2'; online.setlistSelection=2
   online:drawState(); table.remove(roomFixture.setlist,2); online:drawState()
@@ -616,9 +636,17 @@ function love.load()
   online.selectedSessionId='player-2'
   activate('session_primary')
   roomFixture.lifecycle='playing'
-  activate('single_chart_custom')
+  online:chooseSingleChartSource(false)
   assert(online.modal==nil and #BBT.selectorLog==0,
     'Chart source confirmation must dismiss safely without launching SongSelect once a race starts')
+  reset(); BBT.context.sessionId='player-2'; participants[3].verified=false
+  participants[3].ready=false; roomFixture.allowChartTransfers=false
+  online.selectedSessionId='player-2'
+  activate('session_primary')
+  roomFixture.lifecycle='playing'
+  online:drawState()
+  assert(online.modal==nil and #BBT.selectorLog==0,
+    'Chart source modal must auto-close once a race starts')
 
   reset(); roomFixture.lifecycle='set_complete'; roomFixture.currentSetlistIndex=2
   for _,entry in ipairs(roomFixture.setlist) do entry.completed=true end
@@ -735,6 +763,233 @@ function love.load()
     'bounded participant confirmation contains malformed UTF-8')
   participants[3].displayName=originalName
   online.modal=nil
+
+  -- Bug 1 & Bug 2: Form focus sync, Unicode text input, control-char rejection,
+  -- display name max length, address trimming, and Ctrl+V paste.
+  reset(); BBT.lastLobby=nil; online:openForm('host'); online:drawState()
+  assert(online.focusId=='form_displayName','Host form must focus displayName first')
+  online:textinput(' é日本語')
+  assert(online.modal.values.displayName=='Host é日本語',
+    'Form textinput must accept non-ASCII UTF-8 characters')
+  online:textinput('\7'); online:textinput('\n')
+  assert(online.modal.values.displayName=='Host é日本語',
+    'Form textinput must reject ASCII control characters')
+  -- Move focus via arrow keys to form_password and type: password must update, not displayName.
+  for _=1,3 do
+    pendingInputs.menu_down=true; online:updateState(0.016); pendingInputs={}
+    online:drawState()
+  end
+  assert(online.focusId=='form_password','Arrow navigation must move focus to password')
+  assert(online.modal.index==4,'Arrow navigation must keep modal.index synced with focusId')
+  online:textinput('s3cr3t')
+  assert(online.modal.values.password=='s3cr3t' and online.modal.values.displayName=='Host é日本語',
+    'Typing while focused on password must never leak into displayName')
+  -- Focus a non-text button/chip: textinput and backspace must be ignored.
+  online.focusId='form_submit'; online:drawState()
+  online:textinput('nope'); love.keypressed('backspace')
+  assert(online.modal.values.password=='s3cr3t' and online.modal.values.displayName=='Host é日本語',
+    'Typing or deleting while focused on form buttons must not mutate text fields')
+  -- Display name length validation (> 48 chars rejected) and join address trimming.
+  online.modal.values.displayName=string.rep('a',49)
+  online:submitForm()
+  assert(online.modal and online.modal.error=='DISPLAY NAME MAX 48 CHARS',
+    'Display names longer than 48 characters must be rejected')
+  reset(); BBT.lastLobby=nil; online:openForm('join',false); online:drawState()
+  online.modal.values.displayName='  Alice  '
+  online.modal.values.address='  10.0.0.5  '
+  online.modal.values.port=' 32145 '
+  online.modal.values.password='pw'
+  online:submitForm()
+  assert(BBT.commandLog[1].kind=='room.join_request'
+    and BBT.commandLog[1].payload.displayName=='Alice'
+    and BBT.commandLog[1].payload.address=='10.0.0.5:32145',
+    'Join submission must trim displayName and address and format port cleanly')
+  -- Ctrl+V paste support.
+  reset(); BBT.lastLobby=nil; online:openForm('join',false); online:drawState()
+  online.focusId='form_address'; online.modal.values.address=''
+  local origIsDown=love.keyboard.isDown
+  local origGetClipboard=love.system and love.system.getClipboardText
+  love.keyboard.isDown=function(k) return k=='lctrl' end
+  love.system=love.system or {}
+  love.system.getClipboardText=function() return '192.168.1.99\r\n' end
+  love.keypressed('v')
+  love.keyboard.isDown=origIsDown
+  love.system.getClipboardText=origGetClipboard
+  assert(online.modal.values.address=='192.168.1.99',
+    'Ctrl+V must paste sanitized clipboard text into the focused form field')
+
+  -- Bug 3: Stationary mouse cursor must not hijack keyboard focus.
+  reset(); online:drawState()
+  local navSetlist=findControl('nav_setlist')
+  mouse.rx=navSetlist.x+5; mouse.ry=navSetlist.y+5
+  online:updateState(0.016); online:updateState(0.016)
+  pendingInputs.menu_down=true; online:updateState(0.016); pendingInputs={}
+  local afterArrowFocus=online.focusId
+  assert(afterArrowFocus~='nav_setlist','Arrow key must move focus away from stationary cursor')
+  online:updateState(0.016)
+  assert(online.focusId==afterArrowFocus,'Stationary mouse cursor must not snap focus back')
+  mouse.rx=navSetlist.x+6
+  online:updateState(0.016)
+  assert(online.focusId=='nav_setlist','Moving mouse cursor over a control must focus it')
+  mouse.rx=-1000; mouse.ry=-1000
+
+  -- Bug 4: Setlist #7+ and History #9+ pagination, edge-scrolling, and wheel.
+  reset(); roomFixture.setlist=setlistOf(9); online.workspace='setlist'
+  online:drawState()
+  assert(optionalControl('setlist_entry_set-6') and not optionalControl('setlist_entry_set-7'),
+    'Initial setlist page must display entries 1-6')
+  online.focusId='setlist_entry_set-6'
+  pendingInputs.menu_down=true; online:updateState(0.016); pendingInputs={}
+  online:drawState()
+  assert(optionalControl('setlist_entry_set-7') and online.focusId=='setlist_entry_set-7',
+    'Down arrow on the last visible setlist row must scroll entry 7 into view')
+  activate('setlist_next_page'); online:drawState()
+  assert(optionalControl('setlist_entry_set-9'),'Setlist next page must reach entry 9')
+  activate('setlist_previous'); online:drawState()
+  assert(optionalControl('setlist_entry_set-1'),'Setlist previous page must return to entry 1')
+  online:wheelmoved(0,-1); online:drawState()
+  assert(online.setlistSelection==2,'Mouse wheel must scroll Setlist selection')
+
+  reset(); online.workspace='history'
+  BBT.history={}
+  for i=1,12 do BBT.history[i]={name='Match '..tostring(i),status='CLOSED'} end
+  online:drawState()
+  assert(optionalControl('history_next'),'History with >8 items must expose pagination')
+  activate('history_next'); online:drawState()
+  local histTexts={}
+  for _,entry in ipairs(BBT.layoutAudit.text or {}) do histTexts[entry.value]=true end
+  assert(histTexts['Match 12'],'History pagination must make entries #9+ reachable')
+  activate('history_previous'); online:drawState()
+  assert(online.historyOffset==0,'History previous must return to the first page')
+
+  -- Bug 5: Chart Transfer offer shows name, size, script status, DECLINE, and clears state.
+  reset(); BBT.context.sessionId='player-2'; participants[3].verified=false
+  online.selectedSessionId='player-2'
+  BBT.chartTransfer={state='offer',requestId='req-42',name='cosmic.zip',size=2621440,containsExecutableContent=false}
+  online:drawState()
+  local offerTexts={}
+  for _,entry in ipairs(BBT.layoutAudit.text or {}) do offerTexts[entry.value]=true end
+  assert(offerTexts['OFFER: cosmic.zip'],'Transfer offer must display package name')
+  assert(offerTexts['2.5 MB / NO SCRIPTS'],'Transfer offer must display formatted size and script status')
+  activate('participant_transfer_decline')
+  assert(BBT.commandLog[1].kind=='chart.transfer_decision'
+    and BBT.commandLog[1].payload.requestId=='req-42'
+    and BBT.commandLog[1].payload.accept==false
+    and BBT.commandLog[1].payload.trustRoom==false,
+    'Decline must emit chart.transfer_decision with accept=false')
+  assert(BBT.chartTransfer==nil,'Declining a transfer must clear pending local transfer state')
+  assert(optionalControl('participant_freeplay') and optionalControl('participant_locate'),
+    'Clearing transfer offer must immediately restore local chart matching controls')
+
+  -- Bug 6: Commentator Broadcast chart matching/transfer, slot health, and Autoplay copy.
+  reset(); BBT.context.sessionId='caster-1'; online.workspace='broadcast'
+  BBT.broadcastPlan={
+    revision=1,
+    autoplayAudioEnabled=false,
+    slots={
+      {id='A',active=true,featured=true,participantName='Player 2'},
+      {id='B',active=true,featured=false,participantName='Player 3'},
+      {id='C',active=false,featured=false},
+      {id='D',active=false,featured=false},
+    },
+  }
+  online:drawState()
+  local castOffTexts={}
+  for _,entry in ipairs(BBT.layoutAudit.text or {}) do castOffTexts[entry.value]=true end
+  assert(castOffTexts['MIRROR OFF'],'Commentator with mirror disabled must show MIRROR OFF instead of STARTING')
+  assert(not castOffTexts['FEATURE A STREAM TO ENABLE AUTOPLAY MIX'],
+    'Commentators must not see host-only Feature a Stream prompt')
+  for textValue in pairs(castOffTexts) do
+    assert(not textValue:find('^CANDIDATE:'),'Commentators must not see CANDIDATE header')
+  end
+  assert(optionalControl('broadcast_chart_freeplay') and optionalControl('broadcast_chart_custom')
+    and optionalControl('broadcast_chart_transfer'),
+    'Commentator missing the locked chart must have locate and transfer controls in Broadcast')
+  BBT.mirrorEnabled=true; online:drawState()
+  local castOnTexts={}
+  for _,entry in ipairs(BBT.layoutAudit.text or {}) do castOnTexts[entry.value]=true end
+  assert(castOnTexts['HEALTHY'] and castOnTexts['STARTING'],
+    'Commentator with mirror enabled must combine Host Plan with local renderer health')
+
+  -- Bug 10: Switching an INVALID/DNF player to Spectator must not overflow inspector or overlap nav.
+  reset(); roomFixture.lifecycle='results'
+  participants[5].role='spectator'; participants[5].validity='invalid'
+  participants[5].invalidReason='Missing ordered score event 27'
+  online.selectedSessionId='player-4'
+  online:drawState()
+  assert(#(BBT.layoutAudit.issues or {})==0,
+    'Inspector for INVALID player switched to spectator must have zero layout issues')
+  assert(not optionalControl('participant_run_details'),
+    'RUN DETAILS must be suppressed for spectators')
+  local removeControl=findControl('participant_remove')
+  assert(removeControl.y+removeControl.h<=303,
+    'Inspector REMOVE button must stay inside panel floor (y<=303) and above nav bar')
+
+  -- Bug 11: Inspector gating, Broadcast candidate/FEATURE/Autoplay, RECONNECTING,
+  -- no-chart status, continueAdvancedChart variant, and dynamic/auto-closed modals.
+  reset(); BBT.context.sessionId='request-1'; online.selectedSessionId='request-1'; online:drawState()
+  assert(not optionalControl('participant_freeplay') and not optionalControl('participant_locate'),
+    'Unadmitted participants must not see chart verification buttons')
+  reset(); BBT.context.sessionId='player-2'; participants[3].verified=false
+  roomFixture.lifecycle='results'; online.selectedSessionId='player-2'; online:drawState()
+  assert(not optionalControl('participant_freeplay') and not optionalControl('participant_locate'),
+    'Chart verification buttons must be gated to editable pre-race lifecycles')
+
+  reset(); online.workspace='broadcast'; online.rosterFilter='spectators'; online.selectedSessionId='player-2'
+  online:drawState()
+  assert(optionalControl('broadcast_assign_C'),
+    'Broadcast must resolve candidate independent of Room rosterFilter')
+  participants[3].connected=false; online:drawState()
+  assert(not optionalControl('broadcast_assign_C'),
+    'Broadcast ASSIGN must require candidate connected~=false')
+  participants[3].connected=true; online:drawState()
+  activate('broadcast_feature_B')
+  local featCmd=BBT.commandLog[#BBT.commandLog]
+  assert(featCmd.kind=='renderer.configure' and featCmd.payload.slot=='B'
+    and featCmd.payload.featured==true and featCmd.payload.participantId==nil
+    and featCmd.payload.mode==nil,
+    'FEATURE must send only {slot, featured=true} to avoid restarting the renderer')
+  roomFixture.chart=nil; online:drawState()
+  assert(not optionalControl('broadcast_autoplay'),
+    'ENABLE AUTOPLAY MIX must require room.chart~=nil')
+
+  reset(); BBT.connectionStatus='reconnecting'; online:drawState()
+  local reconTexts={}
+  for _,entry in ipairs(BBT.layoutAudit.text or {}) do reconTexts[entry.value]=true end
+  assert(reconTexts['v0.3.1  /  RECONNECTING'],'Header must surface RECONNECTING status')
+  assert(not optionalControl('session_primary'),'Primary room action must disable while reconnecting')
+  online.workspace='settings'; online:drawState()
+  assert(not optionalControl('settings_validity'),'Mutating room settings must disable while reconnecting')
+
+  reset(); roomFixture.chart=nil; participants[3].verified=false; participants[3].ready=false
+  online.selectedSessionId='player-2'; online:drawState()
+  local noChartTexts={}
+  for _,entry in ipairs(BBT.layoutAudit.text or {}) do noChartTexts[entry.value]=true end
+  assert(noChartTexts['NOT SELECTED'] and noChartTexts['WAITING'] and not noChartTexts['MISMATCH'],
+    'When no chart is selected, inspector must show NOT SELECTED and roster WAITING')
+
+  reset(); roomFixture.lifecycle='results'
+  roomFixture.setlist={
+    setlistEntry(1,'Same Song','Hard',true,false),
+    setlistEntry(2,'Same Song','Expert',false,false),
+  }
+  roomFixture.setlist[2].chart.hash=roomFixture.setlist[1].chart.hash
+  roomFixture.chart=roomFixture.setlist[1].chart; roomFixture.currentSetlistIndex=0
+  activate('session_primary')
+  local advReqId=online.advanceRequestId
+  BBT.pendingRequestId=nil; BBT.lastCompletedRequestId=advReqId
+  roomFixture.currentSetlistIndex=1; roomFixture.chart=roomFixture.setlist[2].chart
+  online:updateState(0.016)
+  assert(#BBT.selectorLog==1 and BBT.selectorLog[1].mode=='verify',
+    'Advancing to a different variant of the same custom chart hash must still open the selector')
+
+  reset(); online.workspace='settings'; BBT.context.sessionId='player-2'; online:openModifiers()
+  roomFixture.modifiers.rate=1.5; online:drawState()
+  assert(online.modal and online.modal.values.rate==1.5,
+    'Read-only modifiers modal must dynamically refresh when room modifiers change')
+  BBT.lastLobby=nil; online:drawState()
+  assert(online.modal==nil,'Room-scoped modals must auto-close when leaving or closing a room')
+
   online:init()
   if autorun then
     auditFile=assert(io.open(output..'/layout-audit.txt','wb'))
