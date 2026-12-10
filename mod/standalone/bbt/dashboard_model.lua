@@ -38,12 +38,13 @@ function Dashboard.summary(context)
   return summary
 end
 
-function Dashboard.participantStatus(participant)
+function Dashboard.participantStatus(participant, hasChart)
   if not participant.admitted then return 'PENDING','yellow' end
   if participant.connected == false then return 'OFFLINE','red' end
+  if participant.role == 'spectator' then return 'WATCHING','cyan' end
   if participant.validity == 'dnf' then return 'DNF','red' end
   if participant.validity == 'invalid' then return 'INVALID','red' end
-  if participant.role == 'spectator' then return 'WATCHING','cyan' end
+  if hasChart == false then return 'WAITING','muted' end
   if participant.ready then return 'READY','green' end
   if participant.verified then return 'VERIFIED','cyan' end
   return 'CHECK CHART','yellow'
@@ -100,7 +101,9 @@ function Dashboard.setlistEntryState(entries, index, currentIndex, lifecycle)
   local active = currentIndex ~= nil and index == currentIndex + 1
   if entry.completed then return 'DONE','muted' end
   if active then return 'NOW','cyan' end
-  if currentIndex == nil or index == currentIndex + 2 then return 'NEXT','green' end
+  if (currentIndex == nil and index == 1) or (currentIndex ~= nil and index == currentIndex + 2) then
+    return 'NEXT','green'
+  end
   return 'QUEUED','white'
 end
 
@@ -108,6 +111,9 @@ function Dashboard.score(participant, lifecycle)
   if not participant or participant.role == 'spectator' then return {rank='—',accuracy='—'} end
   local active = lifecycle == 'playing' or lifecycle == 'results' or lifecycle == 'set_complete'
   if not active then return {rank=nil,accuracy=nil} end
+  if participant.admitted ~= true or participant.validity == 'pending' then
+    return {rank='—',accuracy='—'}
+  end
   if participant.validity == 'dnf' then return {rank='DNF',accuracy='—',tone='red'} end
   if participant.validity == 'invalid' then return {rank='INVALID',accuracy='—',tone='red'} end
   local rank = participant.rank and ('#'..tostring(participant.rank)) or '—'
@@ -168,6 +174,9 @@ function Dashboard.primary(context)
     end
   end
 
+  if context.reconnecting then
+    return action('reconnecting','RECONNECTING','Connection interrupted. Keep Online open while reconnecting to the room.','yellow',false)
+  end
   if phase == 'runtime_starting' then
     return action('wait_runtime','STARTING ONLINE','Preparing room and broadcast services.','yellow',false)
   end

@@ -73,3 +73,21 @@ test('the layout audit still reports the overflow classes it was blind to', asyn
     );
   }
 });
+
+test('the UI harness covers switching an INVALID/DNF player to Spectator without inspector overflow', async () => {
+  const harness = await read('tests/ui-harness/main.lua');
+  const online = await read('mod/shared/bbt/online_state.lua');
+  assert.match(
+    online,
+    /target\.role~='spectator'\s+and\s+\(target\.validity=='invalid'\s+or\s+target\.validity=='dnf'\)/,
+    'Inspector must suppress RUN DETAILS for spectators so REMOVE cannot overflow past y=303 into the bottom nav bar',
+  );
+  assert.ok(
+    harness.includes("'spectator-invalid-inspector'"),
+    'The UI harness must include a deterministic scenario for an INVALID/DNF player switched to Spectator',
+  );
+  assert.ok(
+    harness.includes('removeControl.y+removeControl.h<=303'),
+    'The UI harness must assert that participant_remove stays inside the inspector panel floor',
+  );
+});

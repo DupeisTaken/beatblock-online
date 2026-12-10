@@ -28,6 +28,8 @@ local FILTERS = {
 }
 local STREAMS = {'A','B','C','D'}
 local ROSTER_PAGE_SIZE = 6
+local SETLIST_PAGE_SIZE = 6
+local HISTORY_PAGE_SIZE = 7
 -- Inspector action stack pitch: a 24px control plus a 2px gap. Four stacked
 -- actions plus five detail rows still end on the panel floor at 16pt.
 local ACTION_PITCH = 26
@@ -53,6 +55,51 @@ local function currentRoom()
   return value and value.id~='offline' and value.lifecycle~='closed' and value or nil
 end
 local function isHost() return BBT.isOrganizer() end
+local function isReconnecting() return BBT.connectionStatus=='reconnecting' end
+local function isPreRaceEditable(room)
+  return room~=nil and (room.lifecycle=='forming' or room.lifecycle=='chart_locked' or room.lifecycle=='ready')
+    and not isReconnecting()
+end
+local function trim(value)
+  return (tostring(value or ''):gsub('^%s+',''):gsub('%s+$',''))
+end
+local function utf8Len(value)
+  value=tostring(value or '')
+  if utf8 and utf8.len then
+    local ok,count=pcall(utf8.len,value)
+    if ok and count then return count end
+  end
+  local count=0
+  for i=1,#value do
+    local b=value:byte(i)
+    if b<128 or b>=192 then count=count+1 end
+  end
+  return count
+end
+local function utf8Prefix(value,count)
+  value=tostring(value or '')
+  if count<=0 then return '' end
+  if utf8 and utf8.offset then
+    local ok,stop=pcall(utf8.offset,value,count+1)
+    if ok then return stop and value:sub(1,stop-1) or value end
+  end
+  local seen=0
+  for i=1,#value do
+    local b=value:byte(i)
+    if b<128 or b>=192 then
+      seen=seen+1
+      if seen>count then return value:sub(1,i-1) end
+    end
+  end
+  return value
+end
+local function formatBytes(bytes)
+  local value=tonumber(bytes)
+  if not value or value<0 then return nil end
+  if value>=1048576 then return string.format('%.1f MB',value/1048576)
+  elseif value>=1024 then return string.format('%.1f KB',value/1024)
+  else return tostring(math.floor(value))..' B' end
+end
 local function hit(control)
   local mx,my=mouse and mouse.rx or -1,mouse and mouse.ry or -1
   return mx>=control.x and mx<=control.x+control.w and my>=control.y and my<=control.y+control.h
@@ -62,7 +109,7 @@ local function context()
   return {
     room=currentRoom(), me=BBT.currentPlayer(), isHost=isHost(),
     chartVerified=BBT.chartVerified, runtimeReady=BBT.companionConnected,
-    runtimeStarting=BBT.runtimeStarting,
+    runtimeStarting=BBT.runtimeStarting, reconnecting=isReconnecting(),
   }
 end
 local function bounded(value,limit)
@@ -141,9 +188,24 @@ local function selected(self)
   return participant,list
 end
 
-local function openConfirm(self,title,message,label,run)
-  self.modal={kind='confirm',title=title,message=message,label=label or 'CONFIRM',run=run,returnFocus=self.focusId}
+local function openConfirm(self,title,message,label,run,roomScoped)
+  self.modal={
+    kind='confirm',title=title,message=message,label=label or 'CONFIRM',
+    run=run,returnFocus=self.focusId,roomScoped=roomScoped==true,
+  }
   self.focusId='modal_cancel'
+end
+
+local function activeFormField(self)
+  local modal=self.modal
+  if not modal or modal.kind~='form' or type(self.focusId)~='string' then return nil end
+  for index,key in ipairs(modal.fields) do
+    if self.focusId=='form_'..key then
+      modal.index=index
+      return key
+    end
+  end
+  return nil
 end
 
 local function openForm(self,mode,spectator)
@@ -183,21 +245,63 @@ local function modifierPolicy(room)
   }
 end
 
+local function modifierPolicyKey(values)
+  return string.format('%.1f|%s|%s|%s|%s|%s',
+    tonumber(values.rate) or 1.0, tostring(values.vfx or 'full'),
+    tostring(values.taps or 'default'), tostring(values.sides or 'default'),
+    tostring(values.barelies or 'default'), tostring(values.restartOn or 'none'))
+end
+
 local function modifiersEditable(room)
-  return isHost() and room and (room.lifecycle=='forming' or room.lifecycle=='chart_locked' or room.lifecycle=='ready')
+  return isHost() and isPreRaceEditable(room)
+end
+
+local function syncModalState(self)
+  local modal=self.modal
+  if not modal then return end
+  local room=currentRoom()
+  if (modal.roomScoped or modal.kind=='modifiers' or modal.kind=='chart_source') and not room then
+    closeModal(self)
+    return
+  end
+  if modal.kind=='chart_source' then
+    local verifying=modal.selectionMode=='verify'
+    if (not verifying and not isHost())
+      or (verifying and (not room or not room.chart))
+      or not room or room.lifecycle=='playing' or room.lifecycle=='countdown' or isReconnecting() then
+      closeModal(self)
+      return
+    end
+  end
+  if modal.kind=='modifiers' then
+    local nowEditable=modifiersEditable(room)
+    local current=modifierPolicy(room)
+    local currentKey=modifierPolicyKey(current)
+    if modal.editable~=nowEditable or (not nowEditable and currentKey~=modal.syncedPolicyKey) then
+      modal.editable=nowEditable
+      modal.values=current
+      modal.syncedPolicyKey=currentKey
+      modal.error=nil
+    elseif currentKey~=modal.syncedPolicyKey then
+      modal.syncedPolicyKey=currentKey
+    end
+  end
 end
 
 local function openModifiers(self)
   local room=currentRoom()
   if not room then return end
+  local values=modifierPolicy(room)
   self.modal={
-    kind='modifiers',title='HOST-ENFORCED MODIFIERS',values=modifierPolicy(room),
-    editable=modifiersEditable(room),returnFocus=self.focusId,
+    kind='modifiers',title='HOST-ENFORCED MODIFIERS',values=values,
+    editable=modifiersEditable(room),syncedPolicyKey=modifierPolicyKey(values),
+    returnFocus=self.focusId,roomScoped=true,
   }
   self.focusId=self.modal.editable and 'modifier_rate_down' or 'modal_cancel'
 end
 
 local function submitModifiers(self)
+  syncModalState(self)
   local modal=self.modal
   if not modal or modal.kind~='modifiers' or not modal.editable then return end
   local requestId=BBT.command('room.modifiers_set',{modifiers=modal.values})
@@ -231,7 +335,8 @@ local function chooseSingleChartSource(self,official)
       'REPLACE ORDERED SET',
       'Selecting one chart removes the current ordered set. Continue to Beatblock chart selection?',
       'REPLACE SET',
-      function() launchSingleChartSelector(official,selectionMode) end
+      function() launchSingleChartSelector(official,selectionMode) end,
+      true
     )
     return
   end
@@ -246,6 +351,7 @@ local function openSingleChartSource(self,selectionMode)
     title=mode=='verify' and 'FIND LOCAL CHART' or 'SELECT SINGLE CHART',
     selectionMode=mode,
     returnFocus=self.focusId,
+    roomScoped=true,
   }
   self.focusId='single_chart_official'
 end
@@ -255,18 +361,21 @@ local function submitForm(self)
   if not modal or modal.kind~='form' then return end
   local values=modal.values
   local function missing(value) return tostring(value or ''):match('^%s*$')~=nil end
-  local port=tonumber(values.port)
-  if missing(values.displayName) then modal.error='DISPLAY NAME IS REQUIRED'; return end
-  if modal.mode=='host' and missing(values.name) then modal.error='ROOM NAME IS REQUIRED'; return end
-  if modal.mode~='host' and missing(values.address) then modal.error='HOST ADDRESS IS REQUIRED'; return end
+  local displayName=trim(values.displayName)
+  local roomName=trim(values.name)
+  local address=trim(values.address)
+  local port=tonumber(trim(values.port))
+  if displayName=='' then modal.error='DISPLAY NAME IS REQUIRED'; return end
+  if utf8Len(displayName)>48 then modal.error='DISPLAY NAME MAX 48 CHARS'; return end
+  if modal.mode=='host' and roomName=='' then modal.error='ROOM NAME IS REQUIRED'; return end
+  if modal.mode~='host' and address=='' then modal.error='HOST ADDRESS IS REQUIRED'; return end
   if not port or port<1 or port>65535 or port%1~=0 then modal.error='UDP PORT MUST BE 1-65535'; return end
   if missing(values.password) then modal.error='PASSWORD IS REQUIRED'; return end
   modal.error=nil
-  local displayName=tostring(values.displayName):match('^%s*(.-)%s*$') or tostring(values.displayName)
   local requestId
   if modal.mode=='host' then
     requestId=BBT.command('room.host_request',{
-      displayName=displayName,name=values.name,password=values.password,
+      displayName=displayName,name=roomName,password=values.password,
       port=port,hostApproval=true,allowChartTransfers=true,
       autoRequestChartTransfers=values.autoRequestChartTransfers==true,
       hostParticipating=values.hostParticipating~=false,
@@ -275,7 +384,7 @@ local function submitForm(self)
     })
   else
     requestId=BBT.command('room.join_request',{
-      displayName=displayName,address=values.address..':'..values.port,
+      displayName=displayName,address=address..':'..tostring(port),
       password=values.password,spectator=modal.spectator,
     })
   end
@@ -288,9 +397,12 @@ end
 
 local function header(self)
   ui:text('BEATBLOCK ONLINE',12,7,220,'left','white')
-  local runtimeStatus=BBT.companionConnected and 'READY' or (BBT.runtimeStarting and 'STARTING' or 'OFFLINE')
+  local reconnecting=isReconnecting()
+  local runtimeStatus=reconnecting and 'RECONNECTING'
+    or (BBT.companionConnected and 'READY' or (BBT.runtimeStarting and 'STARTING' or 'OFFLINE'))
   local status='v'..tostring(BBT.version or 'UNKNOWN')..'  /  '..runtimeStatus
-  local statusTone=BBT.companionConnected and 'green' or (BBT.runtimeStarting and 'yellow' or 'red')
+  local statusTone=reconnecting and 'yellow'
+    or (BBT.companionConnected and 'green' or (BBT.runtimeStarting and 'yellow' or 'red'))
   ui:text(status,280,7,308,'right',statusTone)
   local room=currentRoom()
   local primary=Dashboard.primary(context())
@@ -301,14 +413,20 @@ local function header(self)
     local chart=room.chart
     ui:text(room.name or 'ONLINE SESSION',22,31,220,'left','muted')
     ui:text(chart and (chart.songName or chart.packageName) or 'NO CHART SELECTED',22,50,272,'left',chart and 'white' or 'yellow')
-    if chart and primary.id~='request_chart' then
+    if reconnecting then
+      ui:text('RECONNECTING...',280,31,129,'right','yellow')
+    elseif chart and primary.id~='request_chart' then
       -- Ends 5px before the session action. The button paints an opaque fill, so
       -- a right-aligned run that reached x=419 lost its last glyph under it.
       ui:text((chart.variant or '')..(chart.official and '  /  OFFICIAL' or '  /  CUSTOM'),280,31,129,'right','muted')
     end
   else
     ui:text('ONLINE SESSION',22,31,220,'left','muted')
-    ui:text(BBT.companionConnected and 'READY TO CONNECT' or 'LOCAL RUNTIME REQUIRED',22,50,272,'left',BBT.companionConnected and 'green' or 'yellow')
+    ui:text(
+      reconnecting and 'RECONNECTING...' or (BBT.companionConnected and 'READY TO CONNECT' or 'LOCAL RUNTIME REQUIRED'),
+      22,50,272,'left',
+      reconnecting and 'yellow' or (BBT.companionConnected and 'green' or 'yellow')
+    )
   end
   if primary.id=='request_chart' then
     button(self,'session_local_chart',295,36,114,26,'FIND LOCAL',function()
@@ -340,6 +458,8 @@ function runPrimary(self,item)
   elseif item.id=='advance_set' then
     local room=currentRoom()
     self.advancePreviousHash=room and room.chart and room.chart.hash
+    self.advancePreviousVariant=room and room.chart and room.chart.variant
+    self.advancePreviousIndex=room and room.currentSetlistIndex
     self.advanceRequestId=BBT.command('setlist.advance',{})
     if self.advanceRequestId then setWorkspace(self,'setlist') end
   elseif item.id=='view_results' then setWorkspace(self,'room') end
@@ -348,65 +468,88 @@ end
 local function participantActionButtons(self,target,x,y,w)
   local room=currentRoom()
   if not target or not room then return y end
+  local reconnecting=isReconnecting()
+  local roomMutable=room.lifecycle~='playing' and room.lifecycle~='countdown' and not reconnecting
+  local preRaceEditable=isPreRaceEditable(room)
   if isHost() and target.sessionId~=room.hostSessionId then
     if target.admitted~=true then
       button(self,'participant_approve',x,y,w,24,'APPROVE',function()
         BBT.command('room.admission_set',{sessionId=target.sessionId,admit=true,role=target.role})
-      end,'green',room.lifecycle~='playing' and room.lifecycle~='countdown')
+      end,'green',roomMutable)
       y=y+ACTION_PITCH
       button(self,'participant_reject',x,y,w,24,'REJECT',function()
         openConfirm(self,'REJECT REQUEST','Reject '..bounded(target.displayName,32)..' from this room?','REJECT',function()
           BBT.command('room.admission_set',{sessionId=target.sessionId,admit=false,role=target.role})
-        end)
-      end,'red')
+        end,true)
+      end,'red',not reconnecting)
       return y+ACTION_PITCH
     end
     button(self,'participant_role',x,y,w,24,target.role=='spectator' and 'MAKE PLAYER' or 'MAKE SPECTATOR',function()
       BBT.command('room.role_set',{sessionId=target.sessionId,role=target.role=='spectator' and 'player' or 'spectator'})
-    end,'yellow',room.lifecycle~='playing' and room.lifecycle~='countdown')
+    end,'yellow',roomMutable)
     y=y+ACTION_PITCH
     if target.role=='spectator' then
       button(self,'participant_commentator',x,y,w,24,target.commentatorAccess and 'REVOKE COMMENTATOR' or 'GRANT COMMENTATOR',function()
         BBT.command('room.commentator_set',{sessionId=target.sessionId,enabled=not target.commentatorAccess})
-      end,target.commentatorAccess and 'yellow' or 'cyan')
+      end,target.commentatorAccess and 'yellow' or 'cyan',not reconnecting)
       y=y+ACTION_PITCH
     end
     button(self,'participant_remove',x,y,w,24,'REMOVE',function()
       openConfirm(self,'REMOVE PARTICIPANT','Remove '..bounded(target.displayName,32)..' from the room?','REMOVE',function()
         BBT.command('room.kick',{sessionId=target.sessionId})
-      end)
-    end,'red',room.lifecycle~='playing' and room.lifecycle~='countdown')
+      end,true)
+    end,'red',roomMutable)
   elseif target.sessionId==(BBT.context and BBT.context.sessionId) then
     if isHost() then
       local participating=target.role~='spectator'
-      local editable=room.lifecycle=='forming' or room.lifecycle=='chart_locked' or room.lifecycle=='ready'
       button(self,'participant_host_play',x,y,w,24,participating and 'DIRECT NEXT RACE' or 'PLAY NEXT RACE',function()
         BBT.command('room.host_play_set',{participating=not participating})
-      end,participating and 'yellow' or 'green',editable)
+      end,participating and 'yellow' or 'green',preRaceEditable)
       y=y+ACTION_PITCH
     end
     local transfer=BBT.chartTransfer
-    if transfer and (transfer.state=='offer' or transfer.state=='consent') then
-      button(self,'participant_transfer_accept',x,y,w,24,'ACCEPT TRANSFER',function()
-        local run=function()
-          BBT.command('chart.transfer_decision',{
-            requestId=transfer.requestId,accept=true,trustRoom=false,
-            executableContentConfirmed=transfer.containsExecutableContent==true,
-          })
-        end
-        if transfer.containsExecutableContent then
-          openConfirm(self,'SCRIPT CONTENT','This package contains script or executable content. Only accept it if you trust this room host.','ACCEPT',run)
-        else run() end
-      end,'green')
-      y=y+ACTION_PITCH
-      button(self,'participant_transfer_trust',x,y,w,24,'TRUST THIS ROOM',function()
-        BBT.command('chart.transfer_decision',{
-          requestId=transfer.requestId,accept=true,trustRoom=true,
-          executableContentConfirmed=false,
+    local hasOffer=transfer and (transfer.state=='offer' or transfer.state=='consent') and target.admitted==true
+    local leaveAction=isHost() and 'CLOSE ROOM' or 'LEAVE ROOM'
+    local leaveEnabled=room.lifecycle~='playing' and room.lifecycle~='countdown' and (not isHost() or not reconnecting)
+    local leaveHandler=function()
+      openConfirm(self,leaveAction,(isHost() and 'Close this room for every participant?' or 'Leave this room and keep Online available?'),leaveAction,function()
+        BBT.command(isHost() and 'room.close_request' or 'room.leave_request',{})
+      end,true)
+    end
+    if hasOffer then
+      local function decideTransfer(acceptTransfer,trustRoom,confirmed)
+        local reqId=BBT.command('chart.transfer_decision',{
+          requestId=transfer.requestId,accept=acceptTransfer,trustRoom=trustRoom,
+          executableContentConfirmed=confirmed==true,
         })
-      end,'cyan',not transfer.containsExecutableContent)
+        if reqId then BBT.chartTransfer=nil end
+      end
+      local sourceGap=4
+      local acceptWidth=math.floor((w-sourceGap)/2)
+      button(self,'participant_transfer_accept',x,y,acceptWidth,24,'ACCEPT',function()
+        if transfer.containsExecutableContent then
+          local sizeLabel=formatBytes(transfer.size)
+          local packageLabel=(transfer.name and transfer.name~='' and bounded(transfer.name,28) or 'This package')
+            ..(sizeLabel and (' ('..sizeLabel..')') or '')
+          openConfirm(self,'SCRIPT CONTENT',packageLabel..' contains script or executable content. Only accept it if you trust this room host.','ACCEPT',function()
+            decideTransfer(true,false,true)
+          end,true)
+        else
+          decideTransfer(true,false,false)
+        end
+      end,'green',not reconnecting)
+      button(self,'participant_transfer_decline',x+acceptWidth+sourceGap,y,w-acceptWidth-sourceGap,24,'DECLINE',function()
+        decideTransfer(false,false,false)
+      end,'red',not reconnecting)
       y=y+ACTION_PITCH
-    elseif target.role~='spectator' and not target.verified and room.chart then
+      local trustWidth=106
+      button(self,'participant_transfer_trust',x,y,trustWidth,24,'TRUST ROOM',function()
+        decideTransfer(true,true,false)
+      end,'cyan',not reconnecting and not transfer.containsExecutableContent)
+      button(self,'participant_leave_room',x+trustWidth+sourceGap,y,w-trustWidth-sourceGap,24,isHost() and 'CLOSE' or 'LEAVE',leaveHandler,'red',leaveEnabled)
+      return y+ACTION_PITCH
+    elseif target.admitted==true and preRaceEditable and room.chart
+      and (target.role~='spectator' or target.commentatorAccess==true) and not target.verified then
       -- Validation accepts candidates from either native chart source. The
       -- runtime still compares the authoritative fingerprint, so exposing
       -- Freeplay here cannot verify the wrong chart by accident.
@@ -414,29 +557,23 @@ local function participantActionButtons(self,target,x,y,w)
       local sourceWidth=math.floor((w-sourceGap)/2)
       button(self,'participant_freeplay',x,y,sourceWidth,24,'FREEPLAY',function()
         BBT.openOfficialSelect('verify')
-      end,room.chart.official and 'cyan' or 'white')
+      end,room.chart.official and 'cyan' or 'white',not reconnecting)
       button(self,'participant_locate',x+sourceWidth+sourceGap,y,w-sourceWidth-sourceGap,24,'CUSTOM',function()
         BBT.openChartSelect('verify')
-      end,room.chart.official and 'white' or 'cyan')
+      end,room.chart.official and 'white' or 'cyan',not reconnecting)
       y=y+ACTION_PITCH
       if not isHost() then
         button(self,'participant_transfer',x,y,w,24,'REQUEST HOST TRANSFER',function()
           BBT.command('chart.transfer_request',{chartHash=room.chart.hash})
-        end,'yellow',room.allowChartTransfers~=false
+        end,'yellow',not reconnecting and room.allowChartTransfers~=false
           and not room.chart.official and room.chart.transferMode=='host_transfer')
         y=y+ACTION_PITCH
       end
-    elseif target.role~='spectator' and target.ready
-      and (room.lifecycle=='forming' or room.lifecycle=='chart_locked' or room.lifecycle=='ready') then
-      button(self,'participant_unready',x,y,w,24,'UNREADY',function() BBT.command('room.ready_request',{ready=false}) end,'yellow')
+    elseif target.admitted==true and target.role~='spectator' and target.ready and preRaceEditable then
+      button(self,'participant_unready',x,y,w,24,'UNREADY',function() BBT.command('room.ready_request',{ready=false}) end,'yellow',not reconnecting)
       y=y+ACTION_PITCH
     end
-    local action=isHost() and 'CLOSE ROOM' or 'LEAVE ROOM'
-    button(self,'participant_leave_room',x,y,w,24,action,function()
-      openConfirm(self,action,(isHost() and 'Close this room for every participant?' or 'Leave this room and keep Online available?'),action,function()
-        BBT.command(isHost() and 'room.close_request' or 'room.leave_request',{})
-      end)
-    end,'red',room.lifecycle~='playing' and room.lifecycle~='countdown')
+    button(self,'participant_leave_room',x,y,w,24,leaveAction,leaveHandler,'red',leaveEnabled)
   end
 end
 
@@ -475,21 +612,22 @@ local function drawRoster(self,results)
     local participant=list[index]
     if not participant then break end
     local rowY=147+(row-1)*21
-    local focused=self.selectedSessionId==participant.sessionId
-    register(self,'participant_'..participant.sessionId,18,rowY,346,20,function()
+    local isSelected=self.selectedSessionId==participant.sessionId
+    local rowFocused=register(self,'participant_'..participant.sessionId,18,rowY,346,20,function()
       self.selectedSessionId=participant.sessionId
     end)
-    if focused then ui:color('raised'); love.graphics.rectangle('fill',18,rowY,346,20,2,2) end
+    if isSelected then ui:color('raised'); love.graphics.rectangle('fill',18,rowY,346,20,2,2) end
+    if rowFocused then ui:color('white'); love.graphics.rectangle('line',18.5,rowY+.5,345,19,2,2) end
     local participantIsHost=room and participant.sessionId==room.hostSessionId
     local role=participantIsHost and '[H]' or (participant.role=='spectator' and (participant.commentatorAccess and '[C]' or '[S]') or '[P]')
-    ui:text(role..' '..participant.displayName,23,rowY+1,174,'left',focused and 'black' or 'white')
+    ui:text(role..' '..participant.displayName,23,rowY+1,174,'left',isSelected and 'black' or 'white')
     if showScore then
       local score=Dashboard.score(participant,lifecycle)
-      ui:text(score.rank or '—',185,rowY+1,72,'right',focused and 'black' or score.tone or 'white')
-      ui:text(score.accuracy or '—',265,rowY+1,94,'right',focused and 'black' or score.tone or 'white')
+      ui:text(score.rank or '—',185,rowY+1,72,'right',isSelected and 'black' or score.tone or 'white')
+      ui:text(score.accuracy or '—',265,rowY+1,94,'right',isSelected and 'black' or score.tone or 'white')
     else
-      local label,color=Dashboard.participantStatus(participant)
-      ui:text(label,226,rowY+1,133,'right',focused and 'black' or color)
+      local label,color=Dashboard.participantStatus(participant,room and room.chart~=nil)
+      ui:text(label,226,rowY+1,133,'right',isSelected and 'black' or color)
     end
   end
   if #list==0 then ui:text('NO PARTICIPANTS IN THIS FILTER',30,178,324,'center','muted') end
@@ -524,12 +662,15 @@ local function drawInspector(self,target)
   -- instead of being ellipsized mid-word.
   local role=targetIsHost and (target.role=='spectator' and 'HOST DIRECTS' or 'HOST PLAYS')
     or (target.role=='spectator' and (target.commentatorAccess and 'COMMENTATOR' or 'SPECTATOR') or 'PLAYER')
+  local chartValue=target.role=='spectator' and 'NOT REQUIRED'
+    or (not room.chart and 'NOT SELECTED' or (target.verified and 'VERIFIED' or 'MISMATCH'))
+  local runValue=target.role=='spectator' and (targetIsHost and 'DIRECTING' or 'WATCHING')
+    or target.validity=='dnf' and 'DNF' or target.validity=='invalid' and 'INVALID'
+    or target.ready and 'READY' or 'WAITING'
   local labels={
     {'ROLE',role}, {'CONNECTION',target.connected==false and 'OFFLINE' or 'CONNECTED'},
-    {'CHART',target.role=='spectator' and 'NOT REQUIRED' or (target.verified and 'VERIFIED' or 'MISMATCH')},
-    {'RUN',target.validity=='dnf' and 'DNF' or target.validity=='invalid' and 'INVALID'
-      or target.role=='spectator' and (targetIsHost and 'DIRECTING' or 'WATCHING')
-      or target.ready and 'READY' or 'WAITING'},
+    {'CHART',chartValue},
+    {'RUN',runValue},
   }
   if room and (room.lifecycle=='results' or room.lifecycle=='set_complete') and target.role~='spectator' then
     labels[#labels+1]={'SET TOTAL',target.setTotal and string.format('%.2f',target.setTotal) or '—'}
@@ -540,24 +681,35 @@ local function drawInspector(self,target)
   local rowY=126
   for _,item in ipairs(labels) do
     ui:text(item[1],391,rowY,82,'left','muted')
-    ui:text(item[2],473,rowY,103,'right',(item[2]=='MISMATCH' or item[2]=='INVALID' or item[2]=='DNF') and 'red' or 'white')
+    local tone=(item[2]=='MISMATCH' or item[2]=='INVALID' or item[2]=='DNF') and 'red'
+      or (item[2]=='NOT SELECTED' and 'muted' or 'white')
+    ui:text(item[2],473,rowY,103,'right',tone)
     rowY=rowY+19
   end
   local transfer=BBT.chartTransfer
   local actionY=rowY+4
   if transfer and target.sessionId==(BBT.context and BBT.context.sessionId) then
-    local copy=transfer.state=='progress' and ('TRANSFER '..tostring(transfer.percent or 0)..'%')
-      or transfer.state=='offer' and 'TRANSFER OFFER AVAILABLE'
-      or transfer.state=='consent' and 'CONSENT REQUIRED'
-      or nil
-    if copy then
-      ui:text(copy,391,actionY,185,'left',transfer.state=='progress' and 'cyan' or 'yellow')
+    if (transfer.state=='offer' or transfer.state=='consent') and target.admitted==true then
+      local sizeLabel=formatBytes(transfer.size)
+      local titleLine=transfer.name and transfer.name~='' and ('OFFER: '..tostring(transfer.name))
+        or (transfer.state=='consent' and 'CONSENT REQUIRED' or 'TRANSFER OFFER')
+      local metaLine=(sizeLabel and (sizeLabel..' / ') or '')
+        ..(transfer.containsExecutableContent and 'SCRIPTS' or 'NO SCRIPTS')
+      ui:text(titleLine,391,actionY,185,'left','yellow')
+      ui:text(metaLine,391,actionY+19,185,'left',transfer.containsExecutableContent and 'red' or 'muted')
+      actionY=actionY+39
+    elseif transfer.state=='progress' then
+      ui:text('TRANSFER '..tostring(transfer.percent or 0)..'%',391,actionY,185,'left','cyan')
       actionY=actionY+20
     end
   end
-  if target.validity=='invalid' or target.validity=='dnf' then
+  if target.role~='spectator' and (target.validity=='invalid' or target.validity=='dnf') then
     button(self,'participant_run_details',391,actionY,185,24,'RUN DETAILS',function()
-      self.modal={kind='details',title=target.validity=='invalid' and 'INVALID RUN' or 'DID NOT FINISH',message=target.invalidReason or 'The runtime did not provide a detailed reason for this result.',returnFocus=self.focusId}
+      self.modal={
+        kind='details',title=target.validity=='invalid' and 'INVALID RUN' or 'DID NOT FINISH',
+        message=target.invalidReason or 'The runtime did not provide a detailed reason for this result.',
+        returnFocus=self.focusId,roomScoped=true,
+      }
     end,'white')
     actionY=actionY+ACTION_PITCH
   end
@@ -618,26 +770,31 @@ local function drawSetlist(self)
   self.setlistSelection=selection or 1
   self.selectedSetlistEntryId=selectedEntry and selectedEntry.id or nil
   self.setlistSelection,self.setlistOffset=Dashboard.scroll(
-    self.setlistSelection,self.setlistOffset,#entries,0,6
+    self.setlistSelection,self.setlistOffset,#entries,0,SETLIST_PAGE_SIZE
   )
   ui:text('ORDER',20,103,46,'center','muted')
   ui:text('CHART',68,103,284,'left','muted')
   ui:text('VARIANT',360,103,102,'right','muted')
   ui:text('STATE',470,103,100,'right','muted')
-  for visibleIndex=1,6 do
+  for visibleIndex=1,SETLIST_PAGE_SIZE do
     local index=self.setlistOffset+visibleIndex
     local entry=entries[index]
     if not entry then break end
     local y=119+(visibleIndex-1)*22
     local active=room.currentSetlistIndex==index-1
-    local selected=self.setlistSelection==index
+    local isSelected=self.setlistSelection==index
     local state,stateTone=Dashboard.setlistEntryState(entries,index,room.currentSetlistIndex,room.lifecycle)
-    register(self,'setlist_entry_'..tostring(entry.id),20,y,560,22,function()
+    local rowFocused=register(self,'setlist_entry_'..tostring(entry.id),20,y,560,22,function()
       self.setlistSelection=index
       self.selectedSetlistEntryId=entry.id
     end)
     if active then ui:color('raised'); love.graphics.rectangle('fill',20,y,560,22,2,2) end
-    if selected then ui:color('cyan'); love.graphics.rectangle('line',20.5,y+.5,559,21,2,2) end
+    if isSelected then ui:color('cyan'); love.graphics.rectangle('line',20.5,y+.5,559,21,2,2) end
+    if rowFocused then
+      ui:color('white')
+      local inset=isSelected and 2 or 0
+      love.graphics.rectangle('line',20.5+inset,y+.5+inset,559-inset*2,21-inset*2,2,2)
+    end
     local rowTone=active and 'black' or 'white'
     ui:text(tostring(index),20,y+2,46,'center',rowTone)
     ui:text(entry.chart.songName or entry.chart.packageName or 'Chart',68,y+2,284,'left',rowTone)
@@ -645,13 +802,40 @@ local function drawSetlist(self)
     ui:text(state,470,y+2,100,'right',active and 'black' or stateTone)
   end
   if #entries==0 then ui:text('NO CHARTS IN THE ORDERED SET',28,160,544,'center','muted') end
-  local canEdit=isHost() and room.lifecycle~='playing' and room.lifecycle~='countdown'
-  button(self,'setlist_add_official',20,254,276,22,'ADD OFFICIAL',function()
-    BBT.openOfficialSelect('setlist')
-  end,'green',canEdit)
-  button(self,'setlist_add_custom',304,254,276,22,'ADD CUSTOM',function()
-    BBT.openChartSelect('setlist')
-  end,'green',canEdit)
+  local canEdit=isHost() and room.lifecycle~='playing' and room.lifecycle~='countdown' and not isReconnecting()
+  if #entries>SETLIST_PAGE_SIZE then
+    local maxOffset=math.max(0,#entries-SETLIST_PAGE_SIZE)
+    local firstVisible=self.setlistOffset+1
+    local lastVisible=math.min(#entries,self.setlistOffset+SETLIST_PAGE_SIZE)
+    button(self,'setlist_previous',20,254,34,22,'<',function()
+      local nextOffset=math.max(0,(self.setlistOffset or 0)-SETLIST_PAGE_SIZE)
+      local targetIndex=math.min(#entries,nextOffset+1)
+      self.setlistOffset=nextOffset
+      self.setlistSelection=targetIndex
+      self.selectedSetlistEntryId=entries[targetIndex] and entries[targetIndex].id or nil
+    end,'white',self.setlistOffset>0)
+    ui:text(tostring(firstVisible)..'-'..tostring(lastVisible)..' / '..tostring(#entries),56,256,84,'center','muted')
+    button(self,'setlist_next_page',142,254,34,22,'>',function()
+      local nextOffset=math.min(maxOffset,(self.setlistOffset or 0)+SETLIST_PAGE_SIZE)
+      local targetIndex=math.min(#entries,nextOffset+1)
+      self.setlistOffset=nextOffset
+      self.setlistSelection=targetIndex
+      self.selectedSetlistEntryId=entries[targetIndex] and entries[targetIndex].id or nil
+    end,'white',self.setlistOffset<maxOffset)
+    button(self,'setlist_add_official',182,254,196,22,'ADD OFFICIAL',function()
+      BBT.openOfficialSelect('setlist')
+    end,'green',canEdit)
+    button(self,'setlist_add_custom',384,254,196,22,'ADD CUSTOM',function()
+      BBT.openChartSelect('setlist')
+    end,'green',canEdit)
+  else
+    button(self,'setlist_add_official',20,254,276,22,'ADD OFFICIAL',function()
+      BBT.openOfficialSelect('setlist')
+    end,'green',canEdit)
+    button(self,'setlist_add_custom',304,254,276,22,'ADD CUSTOM',function()
+      BBT.openChartSelect('setlist')
+    end,'green',canEdit)
+  end
 
   selection=self.setlistSelection or 1
   selectedEntry=entries[selection]
@@ -661,6 +845,8 @@ local function drawSetlist(self)
     if not selectedEntry or not targetEntry or selectedEntry.completed or targetEntry.completed then return false end
     return not activeSelection or (selection>activeSelection and target>activeSelection)
   end
+  local canRemove=canEdit and selectedEntry~=nil and not selectedEntry.completed
+    and (not activeSelection or selection>activeSelection)
   button(self,'setlist_up',20,279,181,22,'MOVE UP',function()
     local target=selection-1
     BBT.command('setlist.move',{from=selection-1,to=target-1})
@@ -673,11 +859,8 @@ local function drawSetlist(self)
     local entry=entries[selection]
     openConfirm(self,'REMOVE CHART','Remove '..bounded(entry and (entry.chart.songName or entry.chart.packageName) or 'this chart',28)..' from the setlist?','REMOVE',function()
       BBT.command('setlist.remove',{index=selection-1})
-    end)
-  end,'red',canEdit and #entries>0 and not (
-    room.currentSetlistIndex==selection-1
-    and (room.lifecycle=='results' or room.lifecycle=='set_complete')
-  ))
+    end,true)
+  end,'red',canRemove)
 end
 
 local function rendererSlot(id)
@@ -706,7 +889,7 @@ end
 local function drawBroadcastAdvanced(self,room)
   if not self.broadcastDraft then loadBroadcastDraft(self,'A') end
   local draft=self.broadcastDraft
-  local editable=room and room.lifecycle~='playing' and room.lifecycle~='countdown'
+  local editable=room and room.lifecycle~='playing' and room.lifecycle~='countdown' and not isReconnecting()
   ui:text('ADVANCED OBS EXPORT',24,105,220,'left','cyan')
   ui:text('STREAM '..self.broadcastSlot,356,105,220,'right','white')
 
@@ -773,42 +956,77 @@ local function drawBroadcast(self)
     drawBroadcastAdvanced(self,room)
     return
   end
-  local target=selected(self)
-  local rendererEditable=room and room.lifecycle~='playing' and room.lifecycle~='countdown'
+  local reconnecting=isReconnecting()
+  -- Resolve candidate player independent of Room's rosterFilter so switching
+  -- filters in Room cannot hide or clear the Broadcast assignment target.
+  local target=Dashboard.selectedParticipant(context(),'all',self.selectedSessionId)
+  local rendererEditable=room and room.lifecycle~='playing' and room.lifecycle~='countdown' and not reconnecting
+  local canAssign=rendererEditable and target~=nil and target.admitted==true
+    and target.connected~=false and target.role~='spectator'
+  local mirrorEnabled=BBT.mirrorEnabled or (BBT.runtimeSnapshot and BBT.runtimeSnapshot.mirrorEnabled)
+  local me=BBT.currentPlayer()
+  local localChartVerified=BBT.chartVerified==true
+  if me and me.verified~=nil then
+    if BBT.chartVerified==false then localChartVerified=false
+    else localChartVerified=me.verified==true end
+  end
+  local commentatorNeedsChart=authority=='commentator' and room~=nil and room.chart~=nil and not localChartVerified
   ui:text(authority=='host' and 'HOST PLAN' or 'HOST PLAN  /  READ ONLY',24,105,270,'left','cyan')
-  ui:text(target and ('CANDIDATE: '..target.displayName) or 'CANDIDATE: SELECT A PLAYER',306,105,270,'right','muted')
+  if authority=='host' then
+    ui:text(target and ('CANDIDATE: '..target.displayName) or 'CANDIDATE: SELECT A PLAYER',306,105,270,'right','muted')
+  elseif commentatorNeedsChart then
+    ui:text(mirrorEnabled and 'CHART MISSING  /  MIRROR ON' or 'CHART MISSING  /  MIRROR OFF',306,105,270,'right','yellow')
+  else
+    ui:text(mirrorEnabled and 'THIS PC: MIRROR ON' or 'THIS PC: MIRROR OFF',306,105,270,'right',mirrorEnabled and 'green' or 'yellow')
+  end
   -- STOP/ASSIGN and FEATURE need 56 and 63 pixels of glyphs at 16pt, so the
   -- four stream cards span the whole panel instead of clipping their own
   -- action labels inside a 132px card.
   for index,id in ipairs(STREAMS) do
     local slot=authority=='host' and rendererSlot(id) or planSlot(id)
+    local localSlot=authority=='commentator' and rendererSlot(id) or slot
     local x=18+(index-1)*142
     ui:color(slot.active and (slot.featured and 'cyan' or 'raised') or 'panel')
     love.graphics.rectangle('fill',x,126,138,104,3,3)
     ui:color('raised'); love.graphics.rectangle('line',x+.5,126.5,137,103,3,3)
     ui:text('STREAM '..id,x+5,132,128,'left',slot.active and 'black' or 'white')
     ui:text(slot.participantName or slot.participant_name or 'UNASSIGNED',x+5,151,128,'left',slot.active and 'black' or 'muted')
-    local health=slot.lastError and 'ERROR' or slot.healthy and 'HEALTHY' or slot.active and 'STARTING' or 'STOPPED'
-    -- An active card fills light (cyan when featured, raised otherwise) and
-    -- `muted` is the same palette value as `raised`, so HEALTHY and STARTING
-    -- were painted in the card's own colour and vanished. The two lines above
-    -- already switch to black when active; this one was missed. Errors keep red,
-    -- which still reads against both light fills.
-    ui:text(health,x+5,170,128,'left',
-      slot.lastError and 'red' or slot.active and 'black' or slot.healthy and 'green' or 'muted')
+    local health,healthColor
+    if authority=='commentator' then
+      if not slot.active then
+        health='STOPPED'; healthColor='muted'
+      elseif not mirrorEnabled then
+        health='MIRROR OFF'; healthColor='black'
+      elseif localSlot.lastError then
+        health='ERROR'; healthColor='red'
+      elseif localSlot.healthy then
+        health='HEALTHY'; healthColor='black'
+      else
+        health='STARTING'; healthColor='black'
+      end
+    else
+      health=slot.lastError and 'ERROR' or slot.healthy and 'HEALTHY' or slot.active and 'STARTING' or 'STOPPED'
+      -- An active card fills light (cyan when featured, raised otherwise) and
+      -- `muted` is the same palette value as `raised`, so HEALTHY and STARTING
+      -- were painted in the card's own colour and vanished. The two lines above
+      -- already switch to black when active; this one was missed. Errors keep red,
+      -- which still reads against both light fills.
+      healthColor=slot.lastError and 'red' or slot.active and 'black' or slot.healthy and 'green' or 'muted'
+    end
+    ui:text(health,x+5,170,128,'left',healthColor)
     if authority=='host' then
-      button(self,'broadcast_assign_'..id,x+5,196,58,26,slot.active and 'STOP' or 'ASSIGN',function()
+      button(self,'broadcast_assign_'..id,x+4,196,58,26,slot.active and 'STOP' or 'ASSIGN',function()
         if slot.active then BBT.command('renderer.stop',{slot=id})
-        elseif target and target.role~='spectator' then
+        elseif canAssign then
           BBT.command('renderer.configure',{
             slot=id,participantId=target.sessionId,participantName=target.displayName,
             mode=slot.mode,width=slot.width,height=slot.height,fps=slot.fps,
             delayMs=slot.delayMs,featured=slot.featured,
           })
         end
-      end,slot.active and 'yellow' or 'cyan',slot.active or (rendererEditable and target and target.role~='spectator'))
-      button(self,'broadcast_feature_'..id,x+68,196,65,26,'FEATURE',function()
-        BBT.command('renderer.configure',{slot=id,participantId=slot.participantId,participantName=slot.participantName,mode=slot.mode,width=slot.width,height=slot.height,fps=slot.fps,delayMs=slot.delayMs,featured=true})
+      end,slot.active and 'yellow' or 'cyan',(slot.active and not reconnecting) or canAssign)
+      button(self,'broadcast_feature_'..id,x+66,196,68,26,'FEATURE',function()
+        BBT.command('renderer.configure',{slot=id,featured=true})
       end,'green',rendererEditable and slot.active and not slot.featured)
     end
   end
@@ -817,17 +1035,29 @@ local function drawBroadcast(self)
     if slot.active and slot.featured then featuredActive=true; break end
   end
   if authority=='commentator' then
-    local enabled=BBT.mirrorEnabled or (BBT.runtimeSnapshot and BBT.runtimeSnapshot.mirrorEnabled)
-    ui:text('THIS PC',24,242,80,'left','white')
-    ui:text(enabled and 'LOCAL MIRROR ENABLED' or 'LOCAL MIRROR DISABLED',112,242,250,'left',enabled and 'green' or 'yellow')
-    button(self,'broadcast_mirror',398,238,178,27,enabled and 'DISABLE MIRROR' or 'ENABLE MIRROR',function()
-      if enabled then BBT.command('broadcast.mirror_set',{enabled=false})
+    if commentatorNeedsChart then
+      button(self,'broadcast_chart_freeplay',24,238,92,27,'FREEPLAY',function()
+        BBT.openOfficialSelect('verify')
+      end,room.chart.official and 'cyan' or 'white',rendererEditable)
+      button(self,'broadcast_chart_custom',120,238,86,27,'CUSTOM',function()
+        BBT.openChartSelect('verify')
+      end,room.chart.official and 'white' or 'cyan',rendererEditable)
+      button(self,'broadcast_chart_transfer',210,238,178,27,'REQUEST TRANSFER',function()
+        BBT.command('chart.transfer_request',{chartHash=room.chart.hash})
+      end,'yellow',rendererEditable and room.allowChartTransfers~=false
+        and not room.chart.official and room.chart.transferMode=='host_transfer')
+    else
+      ui:text('THIS PC',24,242,80,'left','white')
+      ui:text(mirrorEnabled and 'LOCAL MIRROR ENABLED' or 'LOCAL MIRROR DISABLED',112,242,250,'left',mirrorEnabled and 'green' or 'yellow')
+    end
+    button(self,'broadcast_mirror',398,238,178,27,mirrorEnabled and 'DISABLE MIRROR' or 'ENABLE MIRROR',function()
+      if mirrorEnabled then BBT.command('broadcast.mirror_set',{enabled=false})
       else
         openConfirm(self,'ENABLE LOCAL MIRROR','This may start four video renderers plus the host plan autoplay audio renderer and increase CPU/GPU use. Continue?','ENABLE',function()
           BBT.command('broadcast.mirror_set',{enabled=true})
-        end)
+        end,true)
       end
-    end,enabled and 'yellow' or 'cyan')
+    end,mirrorEnabled and 'yellow' or 'cyan',not reconnecting)
   else
     local autoplay=(BBT.runtimeSnapshot and BBT.runtimeSnapshot.autoplayAudio) or {}
     button(self,'broadcast_autoplay',24,238,178,27,
@@ -839,28 +1069,50 @@ local function drawBroadcast(self)
           'Launch one extra audio-only Beatblock renderer with song audio and one perfect native hitsound per positive scoring opportunity?',
           'ENABLE',function()
             BBT.command('broadcast.autoplay_audio_set',{enabled=true})
-          end)
+          end,true)
       end
     end,autoplay.enabled and 'yellow' or 'cyan',
-      rendererEditable and (autoplay.enabled or featuredActive))
+      rendererEditable and (autoplay.enabled or (featuredActive and room and room.chart~=nil)))
     button(self,'broadcast_advanced',398,238,178,27,'ADVANCED EXPORT',function()
       self.broadcastAdvanced=true
       loadBroadcastDraft(self,self.broadcastSlot or 'A')
     end,'white')
   end
   local detail
-  for _,slot in ipairs(BBT.renderers or {}) do if slot.lastError then detail=slot.lastError break end end
   local autoplay=(BBT.runtimeSnapshot and BBT.runtimeSnapshot.autoplayAudio) or {}
-  detail=detail or autoplay.error
+  if authority=='host' or mirrorEnabled then
+    for _,slot in ipairs(BBT.renderers or {}) do if slot.lastError then detail=slot.lastError break end end
+    detail=detail or autoplay.error
+  end
   if detail then
     ui:text('RENDERER: '..bounded(detail,48),24,274,465,'left','red')
     button(self,'broadcast_details',496,270,80,24,'DETAILS',function()
-      self.modal={kind='details',title='RENDERER DETAILS',message=detail,returnFocus=self.focusId}
+      self.modal={kind='details',title='RENDERER DETAILS',message=detail,returnFocus=self.focusId,roomScoped=true}
     end,'white')
+  elseif authority=='commentator' then
+    local plan=BBT.broadcastPlan or (BBT.runtimeSnapshot and BBT.runtimeSnapshot.broadcastPlan)
+    local planAutoplay=plan and (plan.autoplayAudioEnabled or plan.autoplay_audio_enabled)
+    local autoplayLabel,autoplayTone
+    if not mirrorEnabled then
+      autoplayLabel=planAutoplay and 'HOST AUTOPLAY MIX ON  /  ENABLE MIRROR TO LISTEN'
+        or 'LOCAL MIRROR OFF  /  AUTOPLAY MIX FOLLOWS HOST PLAN'
+      autoplayTone='muted'
+    elseif autoplay.enabled then
+      autoplayLabel=autoplay.healthy and 'AUTOPLAY MIX HEALTHY' or 'AUTOPLAY MIX STARTING'
+      autoplayTone='green'
+    elseif planAutoplay then
+      autoplayLabel='AUTOPLAY MIX STARTING FROM HOST PLAN'
+      autoplayTone='yellow'
+    else
+      autoplayLabel='AUTOPLAY MIX OFF IN HOST PLAN'
+      autoplayTone='muted'
+    end
+    ui:text(autoplayLabel,24,276,552,'left',autoplayTone)
   else
     local autoplayLabel=autoplay.enabled and (autoplay.healthy and 'AUTOPLAY MIX HEALTHY' or 'AUTOPLAY MIX STARTING')
-      or (authority=='host' and not rendererEditable and 'AUTOPLAY MIX LOCKED DURING RACE'
-      or (not featuredActive and 'FEATURE A STREAM TO ENABLE AUTOPLAY MIX' or 'AUTOPLAY MIX OFF'))
+      or (not rendererEditable and 'AUTOPLAY MIX LOCKED DURING RACE'
+      or (not (room and room.chart) and 'SELECT A CHART TO ENABLE AUTOPLAY MIX'
+      or (not featuredActive and 'FEATURE A STREAM TO ENABLE AUTOPLAY MIX' or 'AUTOPLAY MIX OFF')))
     ui:text(autoplayLabel,24,276,552,'left',autoplay.enabled and 'green' or 'muted')
   end
 end
@@ -869,13 +1121,29 @@ local function drawHistory(self)
   ui:panel(12,78,382,225,'MATCH HISTORY')
   ui:panel(401,78,187,225,'ACTIONS')
   local history=BBT.history or {}
-  for index,item in ipairs(history) do
-    if index>8 then break end
-    local y=106+(index-1)*22
+  local paginated=#history>8
+  local pageSize=paginated and HISTORY_PAGE_SIZE or 8
+  local maxOffset=math.max(0,#history-pageSize)
+  self.historyOffset=math.max(0,math.min(maxOffset,self.historyOffset or 0))
+  for row=1,pageSize do
+    local item=history[self.historyOffset+row]
+    if not item then break end
+    local y=106+(row-1)*22
     ui:text(item.name or item.roomName or 'Beatblock Room',24,y,235,'left','white')
     ui:text(item.lifecycle or item.status or 'CLOSED',270,y,108,'right','muted')
   end
   if #history==0 then ui:text('NO SAVED MATCHES',30,139,346,'center','muted') end
+  if paginated then
+    local firstVisible=self.historyOffset+1
+    local lastVisible=math.min(#history,self.historyOffset+pageSize)
+    button(self,'history_previous',24,275,34,22,'<',function()
+      self.historyOffset=math.max(0,self.historyOffset-pageSize)
+    end,'white',self.historyOffset>0)
+    ui:text(tostring(firstVisible)..'-'..tostring(lastVisible)..' / '..tostring(#history),64,277,278,'center','muted')
+    button(self,'history_next',348,275,34,22,'>',function()
+      self.historyOffset=math.min(maxOffset,self.historyOffset+pageSize)
+    end,'white',self.historyOffset<maxOffset)
+  end
   button(self,'history_refresh',413,106,163,26,'REFRESH',function() BBT.command('history.list',{}) end,'cyan')
   button(self,'history_prune',413,140,163,26,'PRUNE EVENTS',function()
     openConfirm(self,'PRUNE RAW EVENTS','Remove raw event journals older than 30 days? Match summaries remain available.','PRUNE',function()
@@ -913,18 +1181,15 @@ local function drawSettings(self)
     checksEnabled and 'RUN CHECKS: ON' or 'RUN CHECKS: OFF',function()
     local run=function() BBT.command('room.validity_checks_set',{enabled=not checksEnabled}) end
     if checksEnabled then
-      openConfirm(self,'DISABLE RUN CHECKS','Retries and missing score events will not invalidate plays. Counter bounds and DNF completion rules remain active.','DISABLE',run)
+      openConfirm(self,'DISABLE RUN CHECKS','Retries and missing score events will not invalidate plays. Counter bounds and DNF completion rules remain active.','DISABLE',run,true)
     else run() end
   end,checksEnabled and 'yellow' or 'green',checksEditable)
   button(self,'settings_build_policy',24,177,164,25,
     sameBuildRequired and 'BUILD: SAME' or 'BUILD: ANY',function()
-    local run=function()
-      BBT.command('room.game_build_policy_set',{required=not sameBuildRequired})
-    end
-    if sameBuildRequired then
-      openConfirm(self,'ALLOW MIXED BUILDS','Players on different Beatblock builds may have different chart data or judgement windows. Continue for this room?','ALLOW',run)
-    else run() end
-  end,sameBuildRequired and 'yellow' or 'green',checksEditable)
+    openConfirm(self,'ALLOW MIXED BUILDS','Players on different Beatblock builds may differ on chart data or judgements. Strict matching requires a new room.','ALLOW',function()
+      BBT.command('room.game_build_policy_set',{required=false})
+    end,true)
+  end,sameBuildRequired and 'yellow' or 'green',checksEditable and sameBuildRequired)
   button(self,'settings_transfer_policy',196,177,164,25,
     autoRequests and 'REQUESTS: AUTO' or 'REQUESTS: MANUAL',function()
     BBT.command('room.chart_transfer_policy_set',{autoRequest=not autoRequests})
@@ -1047,7 +1312,7 @@ local function drawModal(self)
       local y=(isHostForm and 52 or 96)+(index-1)*(isHostForm and 32 or 38)
       local labels={displayName='DISPLAY NAME',name='ROOM NAME',address='HOST ADDRESS',port='UDP PORT',password='PASSWORD'}
       ui:text(labels[key],136,y,124,'left','muted')
-      local value=key=='password' and string.rep('*',#modal.values[key]) or modal.values[key]
+      local value=key=='password' and string.rep('*',utf8Len(modal.values[key])) or modal.values[key]
       button(self,'form_'..key,261,y-5,203,27,value,function() modal.index=index; self.focusId='form_'..key end,'white')
     end
     if isHostForm then
@@ -1177,6 +1442,7 @@ local function draw(self)
   -- Native states share one global LÖVE font. Reassert Online's font every
   -- frame so a popup or selector transition cannot leave stale metrics behind.
   applyBeatblockMenuFont()
+  syncModalState(self)
   ui:begin(); self.controls={}
   header(self)
   if self.workspace=='setlist' then drawSetlist(self)
@@ -1191,6 +1457,7 @@ local function draw(self)
   local focused=false
   for _,control in ipairs(self.controls) do if control.id==self.focusId then focused=true end end
   if not focused and self.controls[1] then self.focusId=self.controls[1].id; focused=true end
+  activeFormField(self)
   if not focused then ui.audit.issues[#ui.audit.issues+1]='focus_outside_active_workspace' end
   for left=1,#self.controls do
     for right=left+1,#self.controls do
@@ -1212,7 +1479,11 @@ local function continueAdvancedChart(self)
   local requestId=self.advanceRequestId
   if not requestId or BBT.pendingRequestId==requestId then return false end
   local room=currentRoom()
-  local changed=room and room.chart and room.chart.hash~=self.advancePreviousHash
+  local changed=room and room.chart and (
+    room.currentSetlistIndex~=self.advancePreviousIndex
+    or room.chart.hash~=self.advancePreviousHash
+    or room.chart.variant~=self.advancePreviousVariant
+  )
   local completed=BBT.lastCompletedRequestId==requestId
   -- Disconnect recovery clears the local pending ID before the replacement
   -- room snapshot necessarily arrives. Preserve this continuation until either
@@ -1220,6 +1491,8 @@ local function continueAdvancedChart(self)
   if not completed and not changed then return false end
   self.advanceRequestId=nil
   self.advancePreviousHash=nil
+  self.advancePreviousVariant=nil
+  self.advancePreviousIndex=nil
   -- A reconnect may lose the control ACK after the runtime already advanced
   -- the set. The changed authoritative room chart is equivalent completion
   -- evidence; requiring only lastCompletedRequestId leaves verification closed.
@@ -1233,17 +1506,85 @@ local function continueAdvancedChart(self)
   return true
 end
 
+local function handleWheel(self,_,deltaY)
+  if self.modal or not deltaY or deltaY==0 then return end
+  local step=deltaY>0 and -1 or 1
+  if self.workspace=='setlist' then
+    local room=currentRoom()
+    local entries=room and room.setlist or {}
+    if #entries>SETLIST_PAGE_SIZE then
+      local selection,offset=Dashboard.scroll(self.setlistSelection,self.setlistOffset,#entries,step,SETLIST_PAGE_SIZE)
+      self.setlistSelection=selection
+      self.setlistOffset=offset
+      self.selectedSetlistEntryId=entries[selection] and entries[selection].id or nil
+    end
+  elseif self.workspace=='history' then
+    local history=BBT.history or {}
+    if #history>8 then
+      local maxOffset=math.max(0,#history-HISTORY_PAGE_SIZE)
+      self.historyOffset=math.max(0,math.min(maxOffset,(self.historyOffset or 0)+step))
+    end
+  elseif self.workspace=='room' then
+    local room=currentRoom()
+    if room then
+      local _,list=selected(self)
+      if #list>ROSTER_PAGE_SIZE then
+        local maxOffset=math.max(0,(math.ceil(#list/ROSTER_PAGE_SIZE)-1)*ROSTER_PAGE_SIZE)
+        self.rosterOffset=math.max(0,math.min(maxOffset,(self.rosterOffset or 0)+step*ROSTER_PAGE_SIZE))
+        local participant=list[self.rosterOffset+1]
+        if participant then self.selectedSessionId=participant.sessionId end
+      end
+    end
+  end
+end
+
 local function update(self)
+  syncModalState(self)
   local controls=self.controls or {}
   if #controls==0 then return end
+  local mx=mouse and mouse.rx or -1
+  local my=mouse and mouse.ry or -1
+  local pointerMoved=self.lastMouseX~=nil and self.lastMouseY~=nil
+    and (mx~=self.lastMouseX or my~=self.lastMouseY)
+  self.lastMouseX=mx
+  self.lastMouseY=my
   for _,control in ipairs(controls) do
-    if hit(control) then self.focusId=control.id end
+    local hovered=hit(control)
+    if hovered and (pointerMoved or (mouse and mouse.pressed==1)) then
+      self.focusId=control.id
+      activeFormField(self)
+    end
     if clicked(control) and control.run then control.run(); return end
   end
   local delta=(pressed('menu_down') or pressed('menu_right')) and 1 or (pressed('menu_up') or pressed('menu_left')) and -1 or 0
   if delta~=0 then
+    if not self.modal and self.workspace=='setlist' and (pressed('menu_up') or pressed('menu_down')) then
+      local room=currentRoom()
+      local entries=room and room.setlist or {}
+      if #entries>SETLIST_PAGE_SIZE then
+        local offset=self.setlistOffset or 0
+        local firstEntry=entries[offset+1]
+        local lastEntry=entries[offset+SETLIST_PAGE_SIZE]
+        if pressed('menu_up') and firstEntry and self.focusId=='setlist_entry_'..tostring(firstEntry.id) and offset>0 then
+          local nextIndex=offset
+          self.setlistOffset=offset-1
+          self.setlistSelection=nextIndex
+          self.selectedSetlistEntryId=entries[nextIndex].id
+          self.focusId='setlist_entry_'..tostring(entries[nextIndex].id)
+          return
+        elseif pressed('menu_down') and lastEntry and self.focusId=='setlist_entry_'..tostring(lastEntry.id) and offset+SETLIST_PAGE_SIZE<#entries then
+          local nextIndex=offset+SETLIST_PAGE_SIZE+1
+          self.setlistOffset=offset+1
+          self.setlistSelection=nextIndex
+          self.selectedSetlistEntryId=entries[nextIndex].id
+          self.focusId='setlist_entry_'..tostring(entries[nextIndex].id)
+          return
+        end
+      end
+    end
     local index=((focusIndex(self)-1+delta)%#controls)+1
     self.focusId=controls[index].id
+    activeFormField(self)
     return
   end
   if accept() then
@@ -1265,13 +1606,18 @@ local function update(self)
 end
 
 local function editText(self,text)
+  local key=activeFormField(self)
+  if not key or type(text)~='string' or text=='' then return end
+  if text:find('[%z\1-\31\127]') then return end
   local modal=self.modal
-  if not modal or modal.kind~='form' then return end
-  local key=modal.fields[modal.index]
-  if #modal.values[key] < 64 and text:match('[%g ]') then
-    modal.values[key]=modal.values[key]..text
-    modal.error=nil
-  end
+  local limit=key=='displayName' and 48 or 64
+  local current=tostring(modal.values[key] or '')
+  local remaining=limit-utf8Len(current)
+  if remaining<=0 then return end
+  local addition=utf8Len(text)>remaining and utf8Prefix(text,remaining) or text
+  if addition=='' then return end
+  modal.values[key]=current..addition
+  modal.error=nil
 end
 
 local function removeLastCharacter(value)
@@ -1286,10 +1632,27 @@ local function removeLastCharacter(value)
   return value:sub(1,-2)
 end
 
+local function isCtrlDown()
+  if not (love and love.keyboard and love.keyboard.isDown) then return false end
+  return love.keyboard.isDown('lctrl') or love.keyboard.isDown('rctrl')
+    or love.keyboard.isDown('lgui') or love.keyboard.isDown('rgui')
+end
+
 local function editKey(self,key)
+  local field=activeFormField(self)
+  if not field then return end
+  if key=='v' and isCtrlDown() then
+    if love and love.system and love.system.getClipboardText then
+      local ok,clip=pcall(love.system.getClipboardText)
+      if ok and type(clip)=='string' and clip~='' then
+        clip=clip:gsub('[\r\n]+','')
+        editText(self,clip)
+      end
+    end
+    return
+  end
+  if key~='backspace' and key~='delete' then return end
   local modal=self.modal
-  if not modal or modal.kind~='form' or (key~='backspace' and key~='delete') then return end
-  local field=modal.fields[modal.index]
   modal.values[field]=removeLastCharacter(modal.values[field])
   modal.error=nil
 end
@@ -1302,6 +1665,8 @@ return function()
   function st:chooseSingleChartSource(official) chooseSingleChartSource(self,official) end
   function st:openModifiers() openModifiers(self) end
   function st:submitModifiers() submitModifiers(self) end
+  function st:textinput(text) editText(self,text) end
+  function st:wheelmoved(x,y) handleWheel(self,x,y) end
   st:setInit(function(self,options)
     options=options or {}
     -- Game/Results retain the enforced view long enough for native judgement
@@ -1322,7 +1687,8 @@ return function()
     self.focusId=self.workspace=='room' and 'session_primary' or 'nav_'..self.workspace
     self.controls={}; self.broadcastAdvanced=false; self.broadcastSlot='A'; self.broadcastDraft=nil
     self.setlistSelection=1; self.selectedSetlistEntryId=nil; self.setlistOffset=0; self.rosterOffset=0
-    self.advanceRequestId=nil; self.advancePreviousHash=nil; self.modal=nil
+    self.historyOffset=0; self.lastMouseX=mouse and mouse.rx or nil; self.lastMouseY=mouse and mouse.ry or nil
+    self.advanceRequestId=nil; self.advancePreviousHash=nil; self.advancePreviousVariant=nil; self.advancePreviousIndex=nil; self.modal=nil
     -- Online is a complete state, not a menu modal. Suppress the entity
     -- manager retained from Menu and clear those entities before Song Select
     -- can inherit them on the next transition.
@@ -1343,12 +1709,19 @@ return function()
       editKey(self,key)
     end
     love.keypressed=self.onlineKeyPressed
+    self.previousWheelMoved=love.wheelmoved
+    self.onlineWheelMoved=function(x,y)
+      handleWheel(self,x,y)
+      if self.previousWheelMoved then self.previousWheelMoved(x,y) end
+    end
+    love.wheelmoved=self.onlineWheelMoved
     BBT.startOnlineRuntime()
     if not BBT.pendingRequestId then BBT.command('runtime.snapshot_request',{}) end
   end)
   function st:leave()
     if love.textinput==self.onlineTextInput then love.textinput=self.previousTextInput end
     if love.keypressed==self.onlineKeyPressed then love.keypressed=self.previousKeyPressed end
+    if love.wheelmoved==self.onlineWheelMoved then love.wheelmoved=self.previousWheelMoved end
     if love.keyboard and love.keyboard.setTextInput then love.keyboard.setTextInput(false) end
     -- State changes call leave before initializing the destination. Clear any
     -- retained Player now so it cannot keep updating beside the next state's
