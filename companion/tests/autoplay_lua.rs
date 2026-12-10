@@ -538,6 +538,27 @@ assert(BBT.applyRoomSnapshot({
 })==true,'transferred chart lost verification across room.snapshot')
 assert(BBT.chartVerified==true)
 
+-- Reconnecting runtime.snapshot must preserve reconnecting status and live room/chart state.
+pushInbound({
+  version=3,type='runtime.snapshot',payload={
+    connection='reconnecting',
+    sessionId='guest-2',
+    room={
+      id='room-1',name='Room',hostSessionId='host-1',lifecycle='ready',
+      chart={hash=hashA,packageName='HostOriginalFolder',variant='Expert',expectedMaxHits=420,songName='Signal',official=false},
+      participants={{sessionId='guest-2',displayName='Alice',role='player',admitted=true,verified=true}},
+    },
+    settings={displayName='Alice',hudEnabled=true},
+  },
+})
+BBT.update(0.016)
+assert(BBT.connectionStatus=='reconnecting','runtime.snapshot clobbered reconnecting status')
+assert(BBT.connected==false,'reconnecting snapshot marked client connected')
+assert(BBT.context.sessionId=='guest-2','reconnecting snapshot wiped sessionId')
+assert(BBT.lastLobby and BBT.lastLobby.id=='room-1','reconnecting snapshot wiped lastLobby')
+assert(BBT.localChart and BBT.localChart.hash==hashA,'reconnecting snapshot wiped localChart')
+assert(BBT.mountedChartPath=='C:/cache/a','reconnecting snapshot unmounted active chart')
+
 -- Manual verification for a mismatched path must NOT corrupt BBT.localChart.hash.
 pushInbound({
   version=3,type='chart.verification',payload={

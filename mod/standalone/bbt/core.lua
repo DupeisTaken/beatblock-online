@@ -388,7 +388,8 @@ local function mountExternalChart(packagePath, hash)
   local safeId = type(hash) == 'string' and hash:gsub('[^%w_-]', '') or ''
   if safeId == '' then safeId = 'active' end
   local mountPoint = 'bbt_chart_cache/' .. safeId
-  if BBT.mountedChartPath and BBT.mountedChartPath ~= packagePath then
+  if BBT.mountedChartPath
+    and (BBT.mountedChartPath ~= packagePath or BBT.mountedChartPoint ~= mountPoint) then
     unmountExternalChart()
   end
   if BBT.mountedChartPath == packagePath and BBT.mountedChartPoint == mountPoint then
@@ -460,6 +461,8 @@ local function populateLocalChartFromRuntime(payload)
     local mounted = mountExternalChart(diskPath, hash)
     if mounted and chartExistsInVfs(mounted) then
       resolvedLevelPath = mounted
+    elseif mounted then
+      unmountExternalChart()
     end
   end
   if not resolvedLevelPath then
@@ -1325,16 +1328,24 @@ local function handleCommand(raw)
     BBT.mirrorEnabled = message.payload.mirrorEnabled == true
     BBT.history = message.payload.history or {}
     BBT.settings = message.payload.settings or BBT.settings
-    BBT.connectionStatus = message.payload.connection or BBT.connectionStatus
+    local snapshotConnection = message.payload.connection
     BBT.context.sessionId = message.payload.sessionId or BBT.context.sessionId
     if BBT.settings and type(BBT.settings.displayName) == 'string' and BBT.settings.displayName ~= '' then
       BBT.context.playerName = BBT.settings.displayName
     end
     if message.payload.room then BBT.applyRoomSnapshot(message.payload.room) end
-    BBT.connected = (BBT.connectionStatus == 'hosting' or BBT.connectionStatus == 'connected')
-      and (not BBT.lastLobby or (BBT.lastLobby.lifecycle ~= 'closed' and BBT.lastLobby.id ~= 'offline'))
-    if not BBT.connected then
+    if snapshotConnection == 'reconnecting' then
+      BBT.connectionStatus = 'reconnecting'
+      BBT.connected = false
+    elseif snapshotConnection == 'offline' then
       clearRoomSessionState(true)
+    else
+      if snapshotConnection then BBT.connectionStatus = snapshotConnection end
+      BBT.connected = (BBT.connectionStatus == 'hosting' or BBT.connectionStatus == 'connected')
+        and (not BBT.lastLobby or (BBT.lastLobby.lifecycle ~= 'closed' and BBT.lastLobby.id ~= 'offline'))
+      if not BBT.connected then
+        clearRoomSessionState(true)
+      end
     end
     if BBT.settings and BBT.settings.hudEnabled ~= nil then BBT.hudEnabled = BBT.settings.hudEnabled == true end
     BBT.diagnostics = message.payload.diagnostics or BBT.diagnostics
