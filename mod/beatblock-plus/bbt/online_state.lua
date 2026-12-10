@@ -216,7 +216,15 @@ local function chooseSingleChartSource(self,official)
   -- may replace an ordered set and therefore needs the destructive warning.
   local selectionMode=self.modal and self.modal.selectionMode or 'single'
   local room=currentRoom()
-  local entries=room and room.setlist or {}
+  if not room or room.lifecycle=='countdown' or room.lifecycle=='playing' then
+    closeModal(self)
+    return
+  end
+  if selectionMode=='verify' and not room.chart then
+    closeModal(self)
+    return
+  end
+  local entries=room.setlist or {}
   if selectionMode=='single' and #entries>0 then
     openConfirm(
       self,
@@ -232,10 +240,11 @@ local function chooseSingleChartSource(self,official)
 end
 
 local function openSingleChartSource(self,selectionMode)
+  local mode=selectionMode or 'single'
   self.modal={
     kind='chart_source',
-    title='SELECT SINGLE CHART',
-    selectionMode=selectionMode or 'single',
+    title=mode=='verify' and 'FIND LOCAL CHART' or 'SELECT SINGLE CHART',
+    selectionMode=mode,
     returnFocus=self.focusId,
   }
   self.focusId='single_chart_official'
@@ -315,7 +324,7 @@ function runPrimary(self,item)
   elseif item.id=='locate_chart' then
     local room=currentRoom()
     if room and room.chart then
-      if room.chart.official then BBT.openOfficialSelect('verify') else BBT.openChartSelect('verify') end
+      openSingleChartSource(self,'verify')
     end
   elseif item.id=='request_chart' then
     local room=currentRoom()
@@ -1127,7 +1136,9 @@ local function drawModal(self)
     ui:panel(126,84,348,200,modal.title)
     ui:wrapped(
       verifying
-        and 'Choose where the locked chart is installed. Online will verify it without changing the ordered set.'
+        and (hasOrderedSet
+          and 'Choose where the locked chart is installed. Online will verify it without changing the ordered set.'
+          or 'Choose where the locked chart is installed. Online will verify it without replacing the room chart.')
         or hasOrderedSet
         and 'Choose a Beatblock source. You will confirm before this single chart replaces the ordered set.'
         or 'Choose which Beatblock library supplies this one-off room chart.',

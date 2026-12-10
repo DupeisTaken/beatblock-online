@@ -585,7 +585,8 @@ function love.load()
   participants[3].ready=false; online.selectedSessionId='player-2'
   activate('session_local_chart')
   assert(online.modal and online.modal.kind=='chart_source'
-    and online.modal.selectionMode=='verify',
+    and online.modal.selectionMode=='verify'
+    and online.modal.title=='FIND LOCAL CHART',
     'Top Find Local must open the shared chart source dialog in verification mode')
   activate('single_chart_official')
   assert(#BBT.selectorLog==1 and BBT.selectorLog[1].source=='official'
@@ -597,6 +598,27 @@ function love.load()
   assert(#BBT.selectorLog==1 and BBT.selectorLog[1].source=='custom'
     and BBT.selectorLog[1].mode=='verify',
     'Find Local Custom selection must verify the locked chart without replacing it')
+
+  reset(); BBT.context.sessionId='player-2'; participants[3].verified=false
+  participants[3].ready=false; roomFixture.allowChartTransfers=false
+  online.selectedSessionId='player-2'
+  activate('session_primary')
+  assert(online.modal and online.modal.kind=='chart_source'
+    and online.modal.selectionMode=='verify'
+    and online.modal.title=='FIND LOCAL CHART',
+    'Top Find Matching Chart must open the shared chart source dialog in verification mode')
+  activate('single_chart_official')
+  assert(#BBT.selectorLog==1 and BBT.selectorLog[1].source=='official'
+    and BBT.selectorLog[1].mode=='verify',
+    'Find Matching Chart Freeplay selection must verify the locked chart without replacing it')
+  reset(); BBT.context.sessionId='player-2'; participants[3].verified=false
+  participants[3].ready=false; roomFixture.allowChartTransfers=false
+  online.selectedSessionId='player-2'
+  activate('session_primary')
+  roomFixture.lifecycle='playing'
+  activate('single_chart_custom')
+  assert(online.modal==nil and #BBT.selectorLog==0,
+    'Chart source confirmation must dismiss safely without launching SongSelect once a race starts')
 
   reset(); roomFixture.lifecycle='set_complete'; roomFixture.currentSetlistIndex=2
   for _,entry in ipairs(roomFixture.setlist) do entry.completed=true end
