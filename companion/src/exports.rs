@@ -61,12 +61,46 @@ impl ExportPublisher {
         std::thread::Builder::new()
             .name("bbt-exports".into())
             .spawn(move || {
+                const MAX_AUTOMATIC_RETRIES: u32 = 10;
                 let mut cache = HashMap::new();
-                while let Ok(signal) = receiver.recv() {
+                let mut retry_pending = false;
+                let mut retry_attempts: u32 = 0;
+                loop {
                     let mut flushers = Vec::new();
-                    if let ExportSignal::Flush(done) = signal {
-                        flushers.push(done);
+                    let from_retry_timer;
+                    if retry_pending && retry_attempts < MAX_AUTOMATIC_RETRIES {
+                        let backoff_ms = 100u64.saturating_mul(1u64 << retry_attempts.min(4));
+                        match receiver.recv_timeout(Duration::from_millis(backoff_ms)) {
+                            Ok(ExportSignal::Flush(done)) => {
+                                flushers.push(done);
+                                retry_attempts = 0;
+                                from_retry_timer = false;
+                            }
+                            Ok(ExportSignal::Wake) => {
+                                retry_attempts = 0;
+                                from_retry_timer = false;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                retry_attempts += 1;
+                                from_retry_timer = true;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
                     } else {
+                        match receiver.recv() {
+                            Ok(ExportSignal::Flush(done)) => {
+                                flushers.push(done);
+                                retry_attempts = 0;
+                                from_retry_timer = false;
+                            }
+                            Ok(ExportSignal::Wake) => {
+                                retry_attempts = 0;
+                                from_retry_timer = false;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if flushers.is_empty() && !from_retry_timer {
                         // OBS text does not benefit from per-frame filesystem
                         // churn. Hold one short window so gameplay, featured,
                         // and room updates collapse into a single coherent batch.
@@ -88,13 +122,17 @@ impl ExportPublisher {
                         }
                     }
                     worker_wake.store(false, Ordering::Release);
-                    write_pending(
+                    let writes_before = worker_writes.load(Ordering::Relaxed);
+                    retry_pending = write_pending(
                         &directory,
                         &worker_pending,
                         &mut cache,
                         &worker_writes,
                         &worker_bytes,
                     );
+                    if !retry_pending || worker_writes.load(Ordering::Relaxed) > writes_before {
+                        retry_attempts = 0;
+                    }
                     for done in flushers {
                         let _ = done.send(());
                     }
@@ -172,43 +210,116 @@ fn write_pending(
     cache: &mut HashMap<PathBuf, String>,
     completed_writes: &AtomicU64,
     completed_bytes: &AtomicU64,
-) {
+) -> bool {
     let batch = std::mem::take(&mut *pending.lock().expect("export queue poisoned"));
-    let mut write = |path: PathBuf, content: &str| {
+    let mut write_file = |path: PathBuf, content: &str, section_failed: &mut bool| {
         if cache.get(&path).is_some_and(|previous| previous == content) {
-            return Ok(());
+            return;
         }
-        atomic(path.clone(), content)?;
-        cache.insert(path, content.to_owned());
-        completed_writes.fetch_add(1, Ordering::Relaxed);
-        completed_bytes.fetch_add(content.len() as u64, Ordering::Relaxed);
-        Ok(())
-    };
-    let result = (|| -> Result<()> {
-        if let Some((room, slots)) = batch.room {
-            write_room_exports_with(directory, &room, &slots, &mut write)?;
-        }
-        if let Some(gameplay) = batch.gameplay {
-            write_exports_with(directory, &gameplay, &mut write)?;
-        }
-        if let Some(featured) = batch.featured {
-            if let Some(featured) = featured {
-                write_featured_exports_with(directory, &featured, &mut write)?;
-            } else {
-                clear_featured_exports_with(directory, &mut write)?;
+        match atomic(path.clone(), content) {
+            Ok(()) => {
+                cache.insert(path, content.to_owned());
+                completed_writes.fetch_add(1, Ordering::Relaxed);
+                completed_bytes.fetch_add(content.len() as u64, Ordering::Relaxed);
+            }
+            Err(error) => {
+                *section_failed = true;
+                tracing::warn!(%error, path = %path.display(), "OBS export file write failed");
             }
         }
-        if let Some(metadata) = batch.broadcast_metadata {
-            write(
-                directory.join("broadcast_metadata.json"),
-                &serde_json::to_string_pretty(&metadata)?,
-            )?;
+    };
+    let mut any_failed = false;
+
+    if let Some((room, slots)) = batch.room {
+        let mut failed = false;
+        let mut write = |path: PathBuf, content: &str| {
+            write_file(path, content, &mut failed);
+            Ok(())
+        };
+        if let Err(error) = write_room_exports_with(directory, &room, &slots, &mut write) {
+            failed = true;
+            tracing::warn!(%error, "OBS room export batch failed");
         }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        tracing::warn!(%error, "OBS export batch failed");
+        if failed {
+            any_failed = true;
+            let mut queue = pending.lock().expect("export queue poisoned");
+            if queue.room.is_none() {
+                queue.room = Some((room, slots));
+            }
+        }
     }
+
+    if let Some(gameplay) = batch.gameplay {
+        let mut failed = false;
+        let mut write = |path: PathBuf, content: &str| {
+            write_file(path, content, &mut failed);
+            Ok(())
+        };
+        if let Err(error) = write_exports_with(directory, &gameplay, &mut write) {
+            failed = true;
+            tracing::warn!(%error, "OBS gameplay export batch failed");
+        }
+        if failed {
+            any_failed = true;
+            let mut queue = pending.lock().expect("export queue poisoned");
+            if queue.gameplay.is_none() {
+                queue.gameplay = Some(gameplay);
+            }
+        }
+    }
+
+    if let Some(featured) = batch.featured {
+        let mut failed = false;
+        let mut write = |path: PathBuf, content: &str| {
+            write_file(path, content, &mut failed);
+            Ok(())
+        };
+        let result = if let Some(ref state) = featured {
+            write_featured_exports_with(directory, state, &mut write)
+        } else {
+            clear_featured_exports_with(directory, &mut write)
+        };
+        if let Err(error) = result {
+            failed = true;
+            tracing::warn!(%error, "OBS featured export batch failed");
+        }
+        if failed {
+            any_failed = true;
+            let mut queue = pending.lock().expect("export queue poisoned");
+            if queue.featured.is_none() {
+                queue.featured = Some(featured);
+            }
+        }
+    }
+
+    if let Some(metadata) = batch.broadcast_metadata {
+        let mut failed = false;
+        match std::fs::create_dir_all(directory)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| serde_json::to_string_pretty(&metadata).map_err(anyhow::Error::from))
+        {
+            Ok(serialized) => {
+                write_file(
+                    directory.join("broadcast_metadata.json"),
+                    &serialized,
+                    &mut failed,
+                );
+            }
+            Err(error) => {
+                failed = true;
+                tracing::warn!(%error, "OBS broadcast metadata export failed");
+            }
+        }
+        if failed {
+            any_failed = true;
+            let mut queue = pending.lock().expect("export queue poisoned");
+            if queue.broadcast_metadata.is_none() {
+                queue.broadcast_metadata = Some(metadata);
+            }
+        }
+    }
+
+    any_failed
 }
 
 pub fn write_exports(directory: &Path, state: &GameplayState) -> Result<()> {
@@ -324,6 +435,12 @@ fn write_room_exports_with(
     std::fs::create_dir_all(directory)?;
     write(directory.join("room_name.txt"), &room.name)?;
     write(directory.join("lobby_name.txt"), &room.name)?;
+    let song_name = room
+        .chart
+        .as_ref()
+        .map(|chart| chart.song_name.as_str())
+        .unwrap_or("");
+    write(directory.join("song_name.txt"), song_name)?;
     for slot in slots {
         let slot_directory = directory.join("streams").join(&slot.id);
         std::fs::create_dir_all(&slot_directory)?;
@@ -373,11 +490,18 @@ fn write_room_exports_with(
 
 pub fn atomic(path: PathBuf, content: &str) -> Result<()> {
     let temporary = path.with_extension("tmp");
-    let mut file = File::create(&temporary)?;
-    file.write_all(content.as_bytes())?;
-    file.flush()?;
-    replace_file_fast(&temporary, &path)?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut file = File::create(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        replace_file_fast(&temporary, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[cfg(windows)]
@@ -565,6 +689,122 @@ mod tests {
         let second_modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(first_modified, second_modified);
         assert_eq!(publisher.completed_writes(), 8);
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn room_exports_write_and_clear_song_name() {
+        use crate::{
+            model::{AdmissionMode, ChartLock, ChartTransferMode},
+            room::RoomEngine,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("bbt-export-room-song-{}", rand::random::<u64>()));
+        let mut room = RoomEngine::host(
+            "Directing Room".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        room.snapshot.chart = Some(ChartLock {
+            hash: "a".repeat(64),
+            package_name: "chart".into(),
+            song_name: "Locked Song".into(),
+            variant: "Hard".into(),
+            expected_max_hits: 100,
+            official: false,
+            transfer_mode: ChartTransferMode::VerifyOnly,
+        });
+
+        write_room_exports(&root, &room.snapshot, &[RendererSlot::defaults("A", true)]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("song_name.txt")).unwrap(),
+            "Locked Song"
+        );
+
+        room.snapshot.chart = None;
+        write_room_exports(&root, &room.snapshot, &[RendererSlot::defaults("A", true)]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("song_name.txt")).unwrap(),
+            ""
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_export_file_cleans_tmp_isolates_batch_and_retries_retained_update() {
+        use crate::{
+            model::{AdmissionMode, ChartLock, ChartTransferMode},
+            room::RoomEngine,
+        };
+
+        let root = std::env::temp_dir().join(format!("bbt-export-retry-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        // Blocking `song_name.txt` with a directory makes `replace_file_fast`
+        // fail while allowing every other file in the batch to proceed.
+        let blocked = root.join("song_name.txt");
+        std::fs::create_dir(&blocked).unwrap();
+
+        let mut room = RoomEngine::host(
+            "Retry Room".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        room.snapshot.chart = Some(ChartLock {
+            hash: "b".repeat(64),
+            package_name: "chart".into(),
+            song_name: "Recovered Song".into(),
+            variant: "Hard".into(),
+            expected_max_hits: 50,
+            official: false,
+            transfer_mode: ChartTransferMode::VerifyOnly,
+        });
+        let mut slot = RendererSlot::defaults("A", true);
+        slot.active = true;
+        slot.participant_id = Some(room.snapshot.host_session_id.clone());
+        slot.participant_name = Some("Host".into());
+
+        let publisher = ExportPublisher::new(root.clone()).unwrap();
+        publisher.publish_room(room.snapshot.clone(), vec![slot]);
+        publisher.publish_featured(Some(GameplayState {
+            player_name: "Host".into(),
+            ..GameplayState::default()
+        }));
+        publisher.publish_broadcast_metadata(3, "host", false);
+        publisher.flush();
+
+        // Sibling files and subsequent sections must still be written despite
+        // the `song_name.txt` failure, and no `.tmp` artifact may be left behind.
+        assert_eq!(
+            std::fs::read_to_string(root.join("room_name.txt")).unwrap(),
+            "Retry Room"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("streams/A/player_name.txt")).unwrap(),
+            "Host"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("featured_name.txt")).unwrap(),
+            "Host"
+        );
+        assert!(root.join("broadcast_metadata.json").is_file());
+        assert!(
+            !root.join("song_name.tmp").exists(),
+            "failed atomic replace must clean up its .tmp file"
+        );
+
+        // Once the transient blocker disappears, the retained pending room
+        // export retries automatically without needing a new publish call.
+        std::fs::remove_dir(&blocked).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&blocked).ok().as_deref() == Some("Recovered Song") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "Recovered Song");
         drop(publisher);
         let _ = std::fs::remove_dir_all(root);
     }

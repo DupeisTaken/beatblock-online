@@ -294,6 +294,31 @@ mod tests {
         std::env::temp_dir().join(format!("bbt-app-{label}-{}", rand::random::<u64>()))
     }
 
+    fn chart_lock(digit: char, name: &str) -> ChartLock {
+        ChartLock {
+            hash: digit.to_string().repeat(64),
+            package_name: name.into(),
+            song_name: name.into(),
+            variant: "Hard".into(),
+            expected_max_hits: 100,
+            official: false,
+            transfer_mode: ChartTransferMode::VerifyOnly,
+        }
+    }
+
+    fn active_renderer_request(participant_id: String) -> RendererRequest {
+        RendererRequest {
+            participant_id: Some(participant_id),
+            participant_name: Some("Host".into()),
+            mode: Some(crate::model::RendererMode::Full),
+            width: Some(320),
+            height: Some(180),
+            fps: Some(60),
+            delay_ms: Some(500),
+            featured: Some(true),
+        }
+    }
+
     #[tokio::test]
     async fn local_hello_uses_the_displayed_upstream_build_hash() {
         let root = temporary("game-attestation");
@@ -363,6 +388,86 @@ mod tests {
         assert_eq!(validated_room_name("  Finals  ").unwrap(), "Finals");
         assert!(validated_room_name("").is_err());
         assert!(validated_room_name(&"界".repeat(81)).is_err());
+    }
+
+    #[tokio::test]
+    async fn replacing_the_same_chart_after_results_relaunches_active_renderers() {
+        let root = temporary("same-chart-relaunch");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let room = RoomEngine::host(
+            "Same chart".into(),
+            "Host".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let host = room.snapshot.host_session_id.clone();
+        *state.room.write().await = room;
+        *state.local_session_id.write().await = Some(host.clone());
+        state.is_host.store(true, Ordering::Release);
+
+        let chart = chart_lock('a', "Repeat");
+        *state.selected_chart_path.write().await = Some("Custom Levels/Repeat/".into());
+        state.lock_chart(chart.clone(), false).await.unwrap();
+        state
+            .renderer
+            .configure("A", active_renderer_request(host))
+            .unwrap();
+        state
+            .renderer
+            .set_error("A", "sentinel: renderer was not relaunched");
+        state.room.write().await.snapshot.lifecycle = crate::model::RoomLifecycle::Results;
+
+        state.lock_chart(chart, false).await.unwrap();
+
+        assert_eq!(
+            state.room.read().await.snapshot.lifecycle,
+            crate::model::RoomLifecycle::ChartLocked
+        );
+        assert!(state
+            .renderer
+            .slot("A")
+            .unwrap()
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Beatblock installation path is unavailable")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn appending_a_chart_does_not_relaunch_the_unchanged_active_renderer() {
+        let root = temporary("setlist-append-no-relaunch");
+        let (state, _) =
+            AppState::new(root.clone(), "token".into(), CompanionConfig::default()).unwrap();
+        let room = RoomEngine::host("Setlist".into(), "Host".into(), AdmissionMode::PasswordOnly);
+        let host = room.snapshot.host_session_id.clone();
+        *state.room.write().await = room;
+        *state.local_session_id.write().await = Some(host.clone());
+        state.is_host.store(true, Ordering::Release);
+
+        let first = chart_lock('a', "First");
+        *state.selected_chart_path.write().await = Some("Custom Levels/First/".into());
+        state.lock_chart(first.clone(), true).await.unwrap();
+        state
+            .renderer
+            .configure("A", active_renderer_request(host))
+            .unwrap();
+        state.renderer.set_error("A", "sentinel: keep active child");
+        state.room.write().await.snapshot.lifecycle = crate::model::RoomLifecycle::Results;
+        *state.selected_chart_path.write().await = Some("Custom Levels/Second/".into());
+
+        state
+            .lock_chart(chart_lock('b', "Second"), true)
+            .await
+            .unwrap();
+
+        let snapshot = state.room.read().await.snapshot.clone();
+        assert_eq!(snapshot.chart.as_ref().unwrap().hash, first.hash);
+        assert_eq!(snapshot.setlist.len(), 2);
+        assert_eq!(
+            state.renderer.slot("A").unwrap().last_error.as_deref(),
+            Some("sentinel: keep active child")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2193,6 +2298,144 @@ mod tests {
         assert_eq!(event.payload["songName"], "Cached Signal");
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn commentator_room_snapshot_populates_featured_state_and_revocation_clears_exports() {
+        let root = temporary("commentator-exports");
+        let (app, _) = AppState::new(
+            root.clone(),
+            "test-token".into(),
+            CompanionConfig::default(),
+        )
+        .unwrap();
+        let exports_dir = root.join("exports");
+
+        let mut room = RoomEngine::host(
+            "Tourney".into(),
+            "Player One".into(),
+            AdmissionMode::PasswordOnly,
+        );
+        let player_id = room.snapshot.host_session_id.clone();
+        room.snapshot.chart = Some(ChartLock {
+            hash: "c".repeat(64),
+            package_name: "chart".into(),
+            song_name: "Finals Anthem".into(),
+            variant: "Hard".into(),
+            expected_max_hits: 100,
+            official: false,
+            transfer_mode: ChartTransferMode::VerifyOnly,
+        });
+        let commentator_id = "commentator-1".to_string();
+        room.request_join_with_id(commentator_id.clone(), "Caster", ParticipantRole::Spectator)
+            .unwrap();
+        room.set_commentator_access(&commentator_id, true).unwrap();
+        room.snapshot.participants[0].accuracy = 99.25;
+        room.snapshot.participants[0].totals.combo = 123;
+        room.snapshot.participants[0].totals.misses = 1;
+        room.snapshot.participants[0].rank = Some(1);
+        let snapshot = room.snapshot.clone();
+
+        *app.room.write().await = room;
+        *app.local_session_id.write().await = Some(commentator_id.clone());
+        app.is_host.store(false, Ordering::Relaxed);
+        app.local_mirror_enabled.store(true, Ordering::Release);
+        app.renderer
+            .configure(
+                "A",
+                RendererRequest {
+                    participant_id: Some(player_id.clone()),
+                    participant_name: Some("Player One".into()),
+                    mode: None,
+                    width: None,
+                    height: None,
+                    fps: None,
+                    delay_ms: Some(250),
+                    featured: Some(true),
+                },
+            )
+            .unwrap();
+
+        app.apply_host_message(
+            &player_id,
+            Envelope::new("room.snapshot", 1, serde_json::to_value(&snapshot).unwrap()),
+        )
+        .await
+        .unwrap();
+        app.exports.flush();
+
+        let featured = app
+            .renderer
+            .aligned_featured_state(u64::MAX)
+            .expect("commentator room.snapshot must populate aligned_featured_state");
+        assert_eq!(featured.player_name, "Player One");
+        assert_eq!(featured.song_name, "Finals Anthem");
+        assert_eq!(featured.combo, 123);
+        assert_eq!(featured.misses, 1);
+        assert!((featured.accuracy - 99.25).abs() < 0.001);
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("song_name.txt")).unwrap(),
+            "Finals Anthem"
+        );
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+            "Player One"
+        );
+
+        // Publish featured files, then disable local mirror -> must clear stream & featured exports.
+        app.exports.publish_featured(Some(featured.clone()));
+        app.exports.flush();
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+            "Player One"
+        );
+
+        app.set_local_broadcast_mirror(false).await.unwrap();
+        app.exports.flush();
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+            ""
+        );
+
+        // Re-enable mirror & apply an active broadcast plan -> populates stream exports and featured state.
+        let mut active_plan = BroadcastPlan::empty();
+        active_plan.revision = 1;
+        active_plan.slots[0].active = true;
+        active_plan.slots[0].participant_id = Some(player_id.clone());
+        active_plan.slots[0].participant_name = Some("Player One".into());
+        active_plan.slots[0].featured = true;
+        *app.broadcast_plan.write().await = active_plan;
+        app.set_local_broadcast_mirror(true).await.unwrap();
+        app.exports.flush();
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+            "Player One"
+        );
+        assert!(app.renderer.aligned_featured_state(u64::MAX).is_some());
+
+        // broadcast.revoked must stop renderers and clear stream + featured exports.
+        app.exports.publish_featured(Some(featured));
+        app.exports.flush();
+        app.apply_host_message(
+            &player_id,
+            Envelope::new("broadcast.revoked", 2, json!({"reason": "Revoked"})),
+        )
+        .await
+        .unwrap();
+        app.exports.flush();
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(exports_dir.join("featured_name.txt")).unwrap(),
+            ""
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[derive(Clone)]
@@ -2736,6 +2979,7 @@ impl AppState {
                 "commentator_mirror",
                 false,
             );
+            self.publish_room_exports().await;
             self.publish_renderer_snapshot();
         }
         if message.kind == "room.snapshot" || message.kind == "lobby.snapshot" {
@@ -2788,10 +3032,6 @@ impl AppState {
                     tracing::warn!(%error, "failed to persist non-host match history");
                 }
             }
-            self.exports.publish_room(
-                self.room.read().await.snapshot.clone(),
-                self.renderer.slots(),
-            );
             if self.local_mirror_enabled.load(Ordering::Acquire) {
                 let still_allowed = local.is_some_and(|session_id| {
                     snapshot.participants.iter().any(|participant| {
@@ -2805,8 +3045,18 @@ impl AppState {
                     self.local_mirror_enabled.store(false, Ordering::Release);
                     self.renderer.stop_all();
                     self.publish_renderer_snapshot();
+                } else {
+                    let mut synced = std::collections::HashSet::new();
+                    for slot in self.renderer.active_slots() {
+                        if let Some(participant_id) = slot.participant_id {
+                            if synced.insert(participant_id.clone()) {
+                                self.sync_renderer_player(&participant_id).await;
+                            }
+                        }
+                    }
                 }
             }
+            self.publish_room_exports().await;
             self.try_auto_match_locked_chart().await;
         }
         self.apply_common(&message).await?;
@@ -3975,6 +4225,7 @@ impl AppState {
         *self.selected_chart_package_path.write().await = None;
         self.chart_package_paths.write().await.clear();
         self.sync_room_state().await?;
+        self.exports.publish_featured(None);
         self.publish_runtime_snapshot().await
     }
 
@@ -4073,7 +4324,12 @@ impl AppState {
             self.clear_pending_transfer_offers().await;
         }
         self.broadcast_room().await?;
-        if active_hash != previous_hash {
+        // A direct selection always starts a fresh chart lifecycle, even when
+        // the host picks the same package and variant after Results. Its
+        // renderer children must therefore restart to clear their completed
+        // game state. Appending to a setlist is different: it must leave the
+        // currently active chart and its children untouched.
+        if !append_to_setlist || active_hash != previous_hash {
             self.relaunch_active_renderers().await;
         }
         Ok(())
@@ -4163,6 +4419,7 @@ impl AppState {
                 self.relaunch_active_renderers().await;
             } else {
                 self.renderer.stop_all();
+                self.publish_room_exports().await;
                 self.publish_renderer_snapshot();
             }
         }
@@ -4413,6 +4670,7 @@ impl AppState {
         self.room_dirty.store(false, Ordering::Release);
         let room_publication = self.broadcast_room().await;
         self.renderer.stop_all();
+        self.publish_room_exports().await;
         self.local_mirror_enabled.store(false, Ordering::Release);
         self.commentator_subscribers.write().await.clear();
         self.commentator_statuses.write().await.clear();
@@ -4531,6 +4789,7 @@ impl AppState {
                 "Autoplay Mix was disabled because the featured renderer stopped",
             );
         }
+        self.publish_room_exports().await;
         self.refresh_broadcast_plan().await?;
         self.publish_renderer_snapshot();
         Ok(())
@@ -4546,6 +4805,7 @@ impl AppState {
         // Renderer slots are also the authoritative commentator plan. Publish
         // the cleared assignment immediately so remote OBS mirrors do not keep
         // rendering a participant who left the racing roster.
+        self.publish_room_exports().await;
         self.refresh_broadcast_plan().await?;
         self.publish_renderer_snapshot();
         Ok(())
@@ -4731,6 +4991,7 @@ impl AppState {
             self.apply_broadcast_plan_locally().await;
         } else {
             self.renderer.stop_all();
+            self.publish_room_exports().await;
             self.publish_renderer_snapshot();
         }
         self.publish_mirror_status().await;
@@ -4755,15 +5016,21 @@ impl AppState {
                 featured: Some(slot.featured),
             };
             match self.renderer.configure(&slot.id, request) {
-                Ok(_) if self.selected_chart_path.read().await.is_some() => {
-                    if let Err(error) = self.launch_renderer_slot(&slot.id).await {
-                        self.renderer.set_error(&slot.id, error.to_string());
+                Ok(configured) => {
+                    if let Some(participant_id) = configured.participant_id.as_deref() {
+                        self.sync_renderer_player(participant_id).await;
+                    }
+                    if self.selected_chart_path.read().await.is_some() {
+                        if let Err(error) = self.launch_renderer_slot(&slot.id).await {
+                            self.renderer.set_error(&slot.id, error.to_string());
+                        }
+                    } else {
+                        self.renderer.set_error(
+                            &slot.id,
+                            "Host plan received; locate or accept the locked chart to enable video",
+                        );
                     }
                 }
-                Ok(_) => self.renderer.set_error(
-                    &slot.id,
-                    "Host plan received; locate or accept the locked chart to enable video",
-                ),
                 Err(error) => self.renderer.set_error(&slot.id, error.to_string()),
             }
         }
@@ -4775,6 +5042,7 @@ impl AppState {
                 tracing::warn!(%error, "commentator autoplay renderer failed");
             }
         }
+        self.publish_room_exports().await;
         self.publish_renderer_snapshot();
         self.publish_mirror_status().await;
     }
@@ -5113,6 +5381,21 @@ impl AppState {
         let room = RoomEngine::offline();
         *self.lobby.write().await = serde_json::to_value(&room.snapshot).unwrap_or_default();
         *self.room.write().await = room;
+        self.publish_room_exports().await;
+    }
+
+    pub async fn publish_room_exports(&self) {
+        let snapshot = self.room.read().await.snapshot.clone();
+        self.exports.publish_room(snapshot, self.renderer.slots());
+        if !self.renderer.has_active_featured_slot() {
+            self.exports.publish_featured(None);
+        }
+    }
+
+    pub async fn publish_shutdown_exports(&self) {
+        let offline = RoomEngine::offline().snapshot;
+        self.exports.publish_room(offline, self.renderer.slots());
+        self.exports.publish_featured(None);
     }
 
     async fn broadcast_room(&self) -> Result<()> {
