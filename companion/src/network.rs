@@ -104,6 +104,11 @@ pub enum NetworkEvent {
         path: PathBuf,
         executable_content_confirmed: bool,
     },
+    ChartTransferFailed {
+        session_id: String,
+        request_id: String,
+        reason: String,
+    },
     Disconnected {
         session_id: String,
         reason: String,
@@ -954,16 +959,20 @@ impl NetworkHub {
             let transfer_authorizations = incoming_transfer_authorizations.clone();
             let transfers = tokio::spawn(async move {
                 while let Ok(mut stream) = transfer_connection.accept_uni().await {
+                    let mut authorized_request_id: Option<String> = None;
+                    let mut parsed_header = false;
                     let result = async {
                         let header: ChartTransferHeader =
                             tokio::time::timeout(TRANSFER_HEADER_TIMEOUT, read_frame(&mut stream))
                                 .await
                                 .context("chart transfer header stalled for 10 seconds")??;
+                        parsed_header = true;
                         header.validate()?;
                         let authorization = consume_incoming_transfer_authorization(
                             &transfer_authorizations,
                             &transfer_session,
                             &header,
+                            &mut authorized_request_id,
                         )
                         .await?;
                         let directory = std::env::temp_dir().join("beatblock-online-transfers");
@@ -1026,9 +1035,30 @@ impl NetworkHub {
                     }
                     .await;
                     if let Err(error) = result {
+                        let reason = error.to_string();
+                        if authorized_request_id.is_none() && !parsed_header {
+                            let mut pending = transfer_authorizations.write().await;
+                            if let Some(key) = pending
+                                .keys()
+                                .find(|(session, _)| session == &transfer_session)
+                                .cloned()
+                            {
+                                pending.remove(&key);
+                                authorized_request_id = Some(key.1);
+                            }
+                        }
+                        if let Some(request_id) = authorized_request_id {
+                            let _ = transfer_events
+                                .send(NetworkEvent::ChartTransferFailed {
+                                    session_id: transfer_session.clone(),
+                                    request_id,
+                                    reason: reason.clone(),
+                                })
+                                .await;
+                        }
                         let _ = transfer_events
                             .send(NetworkEvent::Diagnostic(format!(
-                                "chart transfer failed: {error}"
+                                "chart transfer failed: {reason}"
                             )))
                             .await;
                     }
@@ -1178,6 +1208,7 @@ async fn consume_incoming_transfer_authorization(
     authorizations: &RwLock<HashMap<(String, String), IncomingTransferAuthorization>>,
     session_id: &str,
     header: &ChartTransferHeader,
+    authorized_request_id: &mut Option<String>,
 ) -> Result<IncomingTransferAuthorization> {
     header.validate()?;
     let authorization = authorizations
@@ -1185,6 +1216,7 @@ async fn consume_incoming_transfer_authorization(
         .await
         .remove(&(session_id.to_owned(), header.request_id.clone()))
         .context("unsolicited chart transfer was rejected")?;
+    *authorized_request_id = Some(header.request_id.clone());
     if authorization.header != *header {
         bail!("chart transfer metadata does not match the accepted offer");
     }
@@ -1944,21 +1976,90 @@ mod tests {
 
         let mut mismatched = offered.clone();
         mismatched.size += 1;
+        let mut matched_id = None;
         assert!(consume_incoming_transfer_authorization(
             &hub.incoming_transfer_authorizations,
             "host",
             &mismatched,
+            &mut matched_id,
         )
         .await
         .is_err());
+        assert_eq!(matched_id.as_deref(), Some("transfer-1"));
+        let mut second_id = None;
         assert!(consume_incoming_transfer_authorization(
             &hub.incoming_transfer_authorizations,
             "host",
             &offered,
+            &mut second_id,
         )
         .await
         .is_err());
+        assert!(second_id.is_none());
         assert!(hub.incoming_transfer_authorizations.read().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aborted_authorized_transfer_emits_chart_transfer_failed() {
+        let (host_events_tx, mut host_events) = mpsc::channel(32);
+        let host = NetworkHub::new(host_events_tx);
+        let address = host.start_host(0, "correct horse".into()).await.unwrap();
+        let (client_events_tx, mut client_events) = mpsc::channel(32);
+        let client = NetworkHub::new(client_events_tx);
+        let client_session = client
+            .join(address, "correct horse", "Player", ParticipantRole::Player)
+            .await
+            .unwrap();
+        let peer = loop {
+            if let NetworkEvent::Authenticated {
+                session_id,
+                hosting: true,
+                ..
+            } = host_events.recv().await.unwrap()
+            {
+                break session_id;
+            }
+        };
+        let header = ChartTransferHeader {
+            request_id: "transfer-trunc".into(),
+            name: "chart.zip".into(),
+            size: 1024,
+            archive_sha256: "a".repeat(64),
+            chart_hash: "b".repeat(64),
+            contains_executable_content: false,
+        };
+        client
+            .authorize_incoming_chart_transfer(&client_session, header.clone(), false)
+            .await
+            .unwrap();
+        // Open a raw unidirectional stream from the host and send a valid header
+        // followed by fewer bytes than declared so the receiver hits EOF mid-transfer.
+        let connection = host
+            .peer_connections
+            .read()
+            .await
+            .get(&peer)
+            .cloned()
+            .unwrap();
+        let mut send = connection.open_uni().await.unwrap();
+        write_frame(&mut send, &header).await.unwrap();
+        send.write_all(b"short").await.unwrap();
+        send.finish().unwrap();
+        let (failed_request, reason) = loop {
+            if let NetworkEvent::ChartTransferFailed {
+                request_id, reason, ..
+            } = tokio::time::timeout(Duration::from_secs(3), client_events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                break (request_id, reason);
+            }
+        };
+        assert_eq!(failed_request, "transfer-trunc");
+        assert!(reason.contains("ended before completion"));
+        host.shutdown().await;
+        client.shutdown().await;
     }
 
     #[test]

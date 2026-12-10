@@ -111,14 +111,12 @@ fn hash_directory_entries(path: &Path, hasher: &mut Sha256) -> Result<usize> {
         if is_junk(entry.path()) {
             continue;
         }
-        let relative = entry
+        let raw_relative = entry
             .path()
             .strip_prefix(path)?
             .to_string_lossy()
-            .replace('\\', "/");
-        if relative.len() > MAX_CHART_PATH_BYTES {
-            anyhow::bail!("chart entry path exceeds the safety limit");
-        }
+            .into_owned();
+        let relative = normalize_entry_path(&raw_relative)?;
         let size = entry.metadata()?.len();
         total_size = total_size.saturating_add(size);
         if entries.len() >= MAX_CHART_FILES || total_size > MAX_CHART_BYTES {
@@ -148,10 +146,7 @@ fn hash_zip_entries(path: &Path, hasher: &mut Sha256) -> Result<usize> {
         if item.is_dir() {
             continue;
         }
-        let name = item.name().replace('\\', "/");
-        if name.len() > MAX_CHART_PATH_BYTES {
-            anyhow::bail!("chart entry path exceeds the safety limit");
-        }
+        let name = normalize_entry_path(item.name())?;
         if is_junk(Path::new(&name)) {
             continue;
         }
@@ -169,23 +164,52 @@ fn hash_zip_entries(path: &Path, hasher: &mut Sha256) -> Result<usize> {
     Ok(entries.len())
 }
 
+fn normalize_entry_path(raw: &str) -> Result<String> {
+    let replaced = raw.replace('\\', "/");
+    let mut segments = Vec::new();
+    for segment in replaced.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            anyhow::bail!("chart entry path contains parent directory traversal");
+        }
+        segments.push(segment);
+    }
+    let normalized = segments.join("/");
+    if normalized.is_empty() {
+        anyhow::bail!("chart entry path is empty");
+    }
+    if normalized.len() > MAX_CHART_PATH_BYTES {
+        anyhow::bail!("chart entry path exceeds the safety limit");
+    }
+    Ok(normalized)
+}
+
 fn hash_entry(
     name: &str,
     expected_size: u64,
     reader: &mut impl Read,
     hasher: &mut Sha256,
 ) -> Result<()> {
+    if expected_size > MAX_CHART_BYTES {
+        anyhow::bail!("chart entry exceeds the 1 GiB safety limit");
+    }
     hasher.update((name.len() as u64).to_le_bytes());
     hasher.update(name.as_bytes());
     hasher.update(expected_size.to_le_bytes());
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
+    let mut limited = reader.by_ref().take(expected_size.saturating_add(1));
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = limited.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        total += read as u64;
+        total = total.saturating_add(read as u64);
+        if total > expected_size || total > MAX_CHART_BYTES {
+            anyhow::bail!("chart entry exceeded its declared or maximum size while being hashed");
+        }
         hasher.update(&buffer[..read]);
     }
     if total != expected_size {
@@ -226,14 +250,12 @@ fn package_manifest(path: &Path) -> Result<Vec<ManifestEntry>> {
                 continue;
             }
             let metadata = entry.metadata()?;
-            let relative = entry
+            let raw_relative = entry
                 .path()
                 .strip_prefix(path)?
                 .to_string_lossy()
-                .replace('\\', "/");
-            if relative.len() > MAX_CHART_PATH_BYTES {
-                anyhow::bail!("chart entry path exceeds the safety limit");
-            }
+                .into_owned();
+            let relative = normalize_entry_path(&raw_relative)?;
             total_size = total_size.saturating_add(metadata.len());
             if result.len() >= MAX_CHART_FILES || total_size > MAX_CHART_BYTES {
                 anyhow::bail!("chart package exceeds the 20,000-file or 1 GiB safety limit");
@@ -266,6 +288,9 @@ fn temporary_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use zip::write::SimpleFileOptions;
+
     #[test]
     fn ignores_os_junk_and_path_order() {
         let root = std::env::temp_dir().join(format!("bbt-hash-{}", rand::random::<u64>()));
@@ -277,5 +302,72 @@ mod tests {
         let second = canonical_chart_hash(&root).unwrap();
         assert_eq!(first.hash, second.hash);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zip_with_dot_slash_and_redundant_slashes_matches_extracted_directory() {
+        let root = std::env::temp_dir().join(format!("bbt-hash-norm-{}", rand::random::<u64>()));
+        let dir = root.join("chart");
+        std::fs::create_dir_all(dir.join("audio")).unwrap();
+        std::fs::write(dir.join("level.json"), b"level-data").unwrap();
+        std::fs::write(dir.join("audio/song.ogg"), b"audio-data").unwrap();
+
+        let archive_path = root.join("chart.zip");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("./level.json", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"level-data").unwrap();
+            zip.start_file("./audio//./song.ogg", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"audio-data").unwrap();
+            zip.start_file("./Thumbs.db", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"junk").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let dir_hash = canonical_chart_hash(&dir).unwrap();
+        let zip_hash = canonical_chart_hash(&archive_path).unwrap();
+        assert_eq!(dir_hash.hash, zip_hash.hash);
+        assert_eq!(dir_hash.file_count, zip_hash.file_count);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hash_entry_bails_immediately_without_reading_unbounded_bytes() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let count = buf.len().min(self.remaining);
+                buf[..count].fill(b'A');
+                self.remaining -= count;
+                self.bytes_read += count;
+                Ok(count)
+            }
+        }
+
+        let mut reader = CountingReader {
+            remaining: 10 * 1024 * 1024,
+            bytes_read: 0,
+        };
+        let mut hasher = Sha256::new();
+        let err = hash_entry("bomb.json", 16, &mut reader, &mut hasher).unwrap_err();
+        assert!(err.to_string().contains("exceeded"));
+        assert_eq!(reader.bytes_read, 17);
+
+        let mut oversized_reader = Cursor::new(b"small");
+        let err = hash_entry(
+            "huge.json",
+            MAX_CHART_BYTES + 1,
+            &mut oversized_reader,
+            &mut hasher,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("1 GiB"));
     }
 }
