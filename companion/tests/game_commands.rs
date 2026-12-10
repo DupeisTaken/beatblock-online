@@ -1121,7 +1121,7 @@ async fn stop_close_setlist_and_shutdown_clear_stale_obs_exports() {
         ""
     );
 
-    // Reassign slot A, then remove the sole setlist entry -> must clear stream + song_name + featured.
+    // Reassign slot A, then close_room -> must clear stream + featured exports.
     app.renderer
         .configure(
             "A",
@@ -1149,14 +1149,10 @@ async fn stop_close_setlist_and_shutdown_clear_stale_obs_exports() {
         "Host"
     );
 
-    app.remove_setlist(0).await.unwrap();
+    app.close_room().await.unwrap();
     app.exports.flush();
     assert_eq!(
         std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
-        ""
-    );
-    assert_eq!(
-        std::fs::read_to_string(exports_dir.join("song_name.txt")).unwrap(),
         ""
     );
     assert_eq!(
@@ -1164,7 +1160,7 @@ async fn stop_close_setlist_and_shutdown_clear_stale_obs_exports() {
         ""
     );
 
-    // Reassign slot A, then close_room -> must clear stream + featured exports.
+    // Reassign slot A, then leave_room -> must clear stream, song_name, and featured exports.
     app.renderer
         .configure(
             "A",
@@ -1188,10 +1184,14 @@ async fn stop_close_setlist_and_shutdown_clear_stale_obs_exports() {
     app.publish_room_exports().await;
     app.exports.flush();
 
-    app.close_room().await.unwrap();
+    app.leave_room().await.unwrap();
     app.exports.flush();
     assert_eq!(
         std::fs::read_to_string(exports_dir.join("streams/A/player_name.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(exports_dir.join("song_name.txt")).unwrap(),
         ""
     );
     assert_eq!(
