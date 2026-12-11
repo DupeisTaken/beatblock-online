@@ -22,14 +22,14 @@ end
 -- These MUST mirror the shipped game's preload/fonts.lua exactly. Beatblock
 -- builds them as:
 --   main         = love.graphics.newFont("assets/fonts/Axmolotl.ttf", 16)
---   digitalDisco = love.graphics.newFont("assets/fonts/DigitalDisco-Thin.ttf", 16)
+--   digitalDisco = love.graphics.newFont("assets/fonts/DigitalDisco-Thin-Edit.ttf", 16)
 -- Online reasserts fonts.digitalDisco every frame, so any drift between this
 -- table and the game means the whole dashboard is baselined at metrics that do
 -- not exist in the product. A smaller size here silently hides real text
 -- overflow; do not "fix" a layout failure by changing a face or a size.
 fonts={
   main=externalFont('Axmolotl.ttf',16),
-  digitalDisco=externalFont('DigitalDisco-Thin.ttf',16),
+  digitalDisco=externalFont('DigitalDisco-Thin-Edit.ttf',16),
 }
 love.graphics.setFont(fonts.digitalDisco)
 mouse={rx=0,ry=0,pressed=nil,disableGameplay=function() end}
@@ -114,7 +114,7 @@ end
 
 BBT={
   version='0.3.1',protocolVersion=3,
-  testedBeatblockVersion='1.7.1a',
+  testedBeatblockVersion='1.9.2a',
   context={sessionId='host-1',playerName='Host',lobbyId='visual-room'},
   lastLobby=roomFixture,companionConnected=true,runtimeStarting=false,connected=true,
   chartVerified=true,hudEnabled=true,settings={
@@ -125,10 +125,10 @@ BBT={
   },
   diagnostics={
     protocolVersion=3,runtimeVersion='0.3.1',peerCount=14,
-    testedBeatblockVersion='1.7.1a',
-    testedBeatblockBuildId='d40b7083',
-    detectedBeatblockVersion='1.7.1a (Early Access)[d40b7083]',
-    detectedBeatblockBuildId='d40b7083',
+    testedBeatblockVersion='1.9.2a',
+    testedBeatblockBuildId='27178cc4',
+    detectedBeatblockVersion='1.9.2a (Early Access)[27178cc4]',
+    detectedBeatblockBuildId='27178cc4',
     detectedBeatblockBuildSource='displayed_build_hash',
   },
   runtimeSnapshot={joinAddress='203.0.113.24:32145',connection='hosting',chartCacheSizeLabel='384.5 MB / 2 GB'},
@@ -428,8 +428,8 @@ function love.load()
   assert(settingsText['v0.3.1  /  READY'],'Header must show version and concise runtime state')
   assert(settingsText['v0.3.1'],'Compatibility must show the installed Online version')
   assert(settingsText['V3 / MATCH'],'Compatibility must document the matching protocol')
-  assert(settingsText['1.7.1a+'],'Compatibility must identify the tested Beatblock baseline')
-  assert(settingsText['BUILD [d40b7083]'],'Compatibility must show the running game build token')
+  assert(settingsText['1.9.2a+'],'Compatibility must identify the tested Beatblock baseline')
+  assert(settingsText['BUILD [27178cc4]'],'Compatibility must show the running game build token')
   for _,label in ipairs({
     'HUD: ON','RUN CHECKS: ON','BUILD: SAME','REQUESTS: MANUAL',
     'MODIFIERS: DEFAULT','DESKTOP MUTE: ON','CLEAR TRANSFER CACHE',

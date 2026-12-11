@@ -3,8 +3,8 @@
   "private": true,
   "version": "0.3.1",
   "beatblockCompatibility": {
-    "testedVersion": "1.7.1a",
-    "testedBuildId": "d40b7083",
+    "testedVersion": "1.9.2a",
+    "testedBuildId": "27178cc4",
     "newerBuilds": "accepted-unverified"
   },
   "packageManager": "pnpm@10.12.1",

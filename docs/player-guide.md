@@ -4,7 +4,7 @@ This is the public guide for Players, Spectators, and first-time hosts. Follow
 the labels shown inside the installer and Beatblock; no command line is needed.
 
 > **Current release:** Beatblock Online `v0.3.1` is tested with Beatblock
-> `1.7.1a (Early Access)[d40b7083]` on Windows 10 2004+ and Windows 11 x64.
+> `1.9.2a (Early Access)[27178cc4]` on Windows 10 2004+ and Windows 11 x64.
 > Newer Beatblock builds may install but remain unverified. See
 > [Before you start](#before-you-start).
 

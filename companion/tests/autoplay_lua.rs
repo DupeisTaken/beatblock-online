@@ -415,6 +415,10 @@ local unmounted={}
 local failMounts=false
 local vfsFiles={}
 local drawnText={}
+local drawnCalls={}
+local drawnLines={}
+local currentFont=nil
+local currentLineWidth=1
 local startedThreads={}
 
 love={
@@ -446,9 +450,16 @@ love={
     getInfo=function(path) return vfsFiles[path] and {type='file'} or nil end,
   },
   graphics={
-    setFont=function() end,
+    setFont=function(f) currentFont=f end,
+    getFont=function() return currentFont end,
+    setLineWidth=function(w) currentLineWidth=w end,
+    getLineWidth=function() return currentLineWidth end,
+    line=function(...) drawnLines[#drawnLines+1]={...} end,
     rectangle=function() end,
-    printf=function(text) drawnText[#drawnText+1]=text end,
+    printf=function(text,x,y,limit,align)
+      drawnText[#drawnText+1]=text
+      drawnCalls[#drawnCalls+1]={text=text,x=x,y=y,limit=limit,align=align}
+    end,
   },
 }
 fonts={digitalDisco={},main={}}
@@ -680,9 +691,60 @@ BBT.context.lobbyId='room-hud'
 BBT.context.sessionId='p1'
 BBT.lastLobby={id='room-hud',participants={{sessionId='p1',displayName='P1',role='player',rank=1,accuracy=100}}}
 BBT.modConfig={showConnectionIndicator=false}
-drawnText={}
+drawnText={}; drawnCalls={}; drawnLines={}
 BBT.drawRaceHud()
-assert(drawnText[1]=='#1/1','showConnectionIndicator=false still drew LINK prefix')
+assert(drawnText[1]=='1st / 1','Placement headline must show ordinal rank / total')
+assert(not drawnText[2]:find('online',1,true) and drawnText[2]:find('place',1,true),'showConnectionIndicator=false must hide connection status')
+assert(drawnCalls[1].x==5 and drawnCalls[1].y==5,'Revamped race HUD must anchor to top-left x=5,y=5 away from native top-right HUD')
+
+-- Revamped 1.9.2a in-game race HUD: multiplayer gap/rival, native outline/uiColor, standing bar, drawUI & renderer suppression.
+BBT.modConfig={showConnectionIndicator=true}
+savedata={options={graphics={showAccuracy=true,showProgressToNextRank='bar'}}}
+local outlineCalls=0
+local lastOutlineArg=nil
+outline=function(fn,col) outlineCalls=outlineCalls+1; lastOutlineArg=col; fn() end
+cs={outline=0,outlineOnlyHUD=2,vfx={uiColor=3,drawUI=true}}
+BBT.lastLobby={
+  id='room-hud',
+  participants={
+    {sessionId='p-lead',displayName='AliceLongName',role='player',admitted=true,rank=1,accuracy=99.42},
+    {sessionId='p1',displayName='P1',role='player',admitted=true,rank=2,accuracy=98.75},
+    {sessionId='p-3',displayName='Bob',role='player',admitted=true,rank=3,accuracy=96.10},
+    {sessionId='spec-1',displayName='Spec',role='spectator',admitted=true},
+  },
+}
+drawnText={}; drawnCalls={}; drawnLines={}
+BBT.drawRaceHud()
+assert(outlineCalls==1 and lastOutlineArg==2,'Race HUD must respect cs.outlineOnlyHUD through native outline()')
+assert(drawnText[1]=='2nd / 3','Multiplayer race HUD must exclude spectators and show ordinal placement/total')
+assert(drawnCalls[1].x==15 and drawnCalls[1].y==5,'Standing bar mode must shift top-left text to x=15')
+assert(drawnText[2]:find('place - online',1,true),'Connected race HUD must show clear place/online sublabel')
+assert(drawnText[2]:find('-0.67% behind #1',1,true),'Trailing player must see gap behind #1')
+assert(drawnText[2]:find('#1 AliceLon. 99.42%',1,true),'Long rival names must truncate cleanly inside top-left safe zone')
+assert(#drawnLines==4,'Standing bar must draw 3 track lines + 1 fill line when showProgressToNextRank is enabled')
+
+-- Leader view compares against #2, and showProgressToNextRank='off' omits the standing bar.
+savedata.options.graphics.showProgressToNextRank='off'
+BBT.context.sessionId='p-lead'
+drawnText={}; drawnCalls={}; drawnLines={}
+BBT.drawRaceHud()
+assert(drawnText[1]=='1st / 3')
+assert(drawnCalls[1].x==5,'Default progress=off mode must align race HUD at x=5')
+assert(drawnText[2]:find('+0.67% ahead of #2',1,true),'Leader must see lead ahead of #2')
+assert(drawnText[2]:find('#2 P1 98.75%',1,true),'Leader must see #2 chasing')
+assert(#drawnLines==0,'Progress=off must not draw standing bar lines')
+
+-- Respects cs.vfx.drawUI=false when connected, but still alerts when disconnected.
+cs.vfx.drawUI=false
+drawnText={}; drawnCalls={}
+BBT.drawRaceHud()
+assert(#drawnText==0,'Connected race HUD should hide when chart disables drawUI')
+BBT.connected=false
+BBT.drawRaceHud()
+assert(drawnText[1]=='1st / 3' and drawnText[2]:find('place - reconnecting',1,true),'Disconnected status must stay visible even if drawUI=false')
+BBT.connected=true
+cs.vfx.drawUI=true
+outline=nil
 
 -- Bug 10: Unprotected decode/encode and nil payload do not crash.
 BBT.sessionActive=true
@@ -717,6 +779,44 @@ local BBT=(function()
 {core}
 end)()
 {scenarios}
+"#
+    ));
+}
+
+#[test]
+fn renderer_syncs_revamped_hud_combo_display_and_float32_accuracy() {
+    let renderer = include_str!("../../mod/shared/bbt/renderer.lua");
+    execute(&format!(
+        r#"
+local Renderer=(function()
+{renderer}
+end)()
+Renderer.sourceScore={{
+  hits=42,misses=1,barelies=2,combo=19,maxCombo=30,
+  currentMaxHits=45,maxHits=100,mineHits=0,
+}}
+local target={{hits=40,misses=2,barelies=0,combo=5,maxCombo=10,currentMaxHits=42,maxHits=100,vfx={{comboDisplay=5}}}}
+Renderer.applySourceScore(target)
+assert(target.combo==19 and target.vfx.comboDisplay==19,'applySourceScore must sync topMiddle vfx.comboDisplay')
+
+-- Verify float32 accuracy quantization recovery (e.g. 99.14 -> 99.13999938964844 in IEEE-754 float32).
+local ffi = require('ffi')
+local buf = ffi.new('uint8_t[48]')
+ffi.cast('uint32_t*', buf)[0] = 1
+ffi.cast('uint32_t*', buf + 4)[0] = 0
+ffi.cast('float*', buf + 8)[0] = 99.14
+ffi.cast('float*', buf + 12)[0] = -4.5
+ffi.cast('uint32_t*', buf + 16)[0] = 99
+ffi.cast('uint32_t*', buf + 36)[0] = 100
+ffi.cast('uint32_t*', buf + 40)[0] = 100
+local inputBuf = ffi.new('uint8_t[32]')
+Renderer.active = true
+Renderer.inputs = {{pointer = inputBuf}}
+Renderer.scores = {{pointer = buf}}
+Renderer.lastScoreSequence = 0
+Renderer.update()
+assert(Renderer.sourceAccuracy == 99.14, 'float32 99.14 must recover exact 99.14, got ' .. tostring(Renderer.sourceAccuracy))
+assert(math.floor(Renderer.sourceAccuracy * 100) / 100 == 99.14, 'HUD math.floor must not truncate 99.14 to 99.13')
 "#
     ));
 }

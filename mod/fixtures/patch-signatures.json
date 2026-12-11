@@ -1,8 +1,8 @@
 {
   "reference": {
-    "beatblockExeSha256": "c91d0853feb12aceb66a821eb5cdffb9c25acf69268bb2cf7451fa42f864de6b",
-    "objectArchiveSha256": "e2e05a97902b879f2fc83442c36eb0abfab6d84d2373a8a3906d176227b1725f",
-    "stateArchiveSha256": "28bec969ddcd2f0a41cc5f0cf29dccab63c997cbb3010b5249bc37bc9a32a94f"
+    "beatblockExeSha256": "f9439bba721592f53f41f6a8d31391b00d6614f6ca03f5d933414e318097708d",
+    "objectArchiveSha256": "e4cc4703181fd33e3d5e9ad76cc594ca1995ae434be56ef36882aa5cec8494cf",
+    "stateArchiveSha256": "4eebfff09dc298b355c4ed90b6ea116113ab7b54421a0729e5b4e391e26cb5e3"
   },
   "patchPatterns": [
     "st:setUpdate(function(self,dt)",
@@ -10,7 +10,8 @@
     "prof.pop(\"entityman update\")",
     "self.gm:update(dt)",
     "  -- read the level",
-    "acc = math.floor(acc*100)/100 -- drop everything after 2sf (round down)",
+    "local grade1, grade2 = GameManager:gradeCalc(accuracy)",
+    "local acc = math.floor(accuracy*100)/100 -- drop everything after 2sf (round down)",
     "self:pauseGame()",
     "function st:restartLevel()",
     "function st:quitLevel()",

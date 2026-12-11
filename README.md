@@ -6,7 +6,7 @@ ordered set, and review synchronized results without leaving Beatblock.
 
 > **Current release:**
 > [`v0.3.1`](docs/releases/v0.3.1.md), tested with Beatblock
-> `1.7.1a (Early Access)[d40b7083]`. Newer Beatblock builds may install, but
+> `1.9.2a (Early Access)[27178cc4]`. Newer Beatblock builds may install, but
 > remain unverified until tested. The installer is currently unsigned, so
 > Windows may show **Unknown publisher**.
 
