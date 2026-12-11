@@ -7,8 +7,8 @@ use std::{fs::File, io::Read, path::Path};
 ///
 /// This is release-note metadata, not an installer allowlist. Newer Beatblock
 /// builds remain installable by default and identify themselves at runtime.
-pub const TESTED_BEATBLOCK_VERSION: &str = "1.7.1a";
-pub const TESTED_BEATBLOCK_BUILD_ID: &str = "d40b7083";
+pub const TESTED_BEATBLOCK_VERSION: &str = "1.9.2a";
+pub const TESTED_BEATBLOCK_BUILD_ID: &str = "27178cc4";
 pub const COMPATIBILITY_ISSUE_URL: &str =
     "https://github.com/DupeisTaken/beatblock-online/issues/new?template=beatblock_compatibility.yml";
 

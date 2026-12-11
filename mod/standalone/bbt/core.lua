@@ -1,7 +1,7 @@
 local BBT = {
   version = '0.3.1',
   protocolVersion = 3,
-  testedBeatblockVersion = '1.7.1a',
+  testedBeatblockVersion = '1.9.2a',
   sequence = 0,
   runSequence = 0,
   snapshotTimer = 0,
@@ -1455,22 +1455,188 @@ function BBT.drawCountdown()
   love.graphics.printf(label, 0, project.res.cy - 20, project.res.x, 'center')
 end
 
-function BBT.drawRaceHud()
-  if not BBT.hudEnabled or BBT.context.lobbyId == 'offline' or not BBT.lastLobby then return end
+local function truncateRaceName(value, maxChars)
+  local text = tostring(value or '')
+  if #text <= maxChars then return text end
+  -- Stay UTF-8 safe when trimming multi-byte display names.
+  local ok, utf8 = pcall(require, 'utf8')
+  if ok and utf8 and utf8.len and utf8.offset then
+    local lenOk, count = pcall(utf8.len, text)
+    if lenOk and count then
+      if count <= maxChars then return text end
+      local cutOk, bytePos = pcall(utf8.offset, text, math.max(1, maxChars))
+      if cutOk and bytePos then return text:sub(1, bytePos - 1) .. '.' end
+    end
+  end
+  return text:sub(1, math.max(1, maxChars - 1)) .. '.'
+end
+
+local function formatOrdinal(value)
+  local n = math.floor(tonumber(value) or 1)
+  local mod100 = n % 100
+  if mod100 >= 11 and mod100 <= 13 then return tostring(n) .. 'th' end
+  local mod10 = n % 10
+  if mod10 == 1 then return tostring(n) .. 'st' end
+  if mod10 == 2 then return tostring(n) .. 'nd' end
+  if mod10 == 3 then return tostring(n) .. 'rd' end
+  return tostring(n) .. 'th'
+end
+
+local function buildRaceHudState()
+  if not BBT.hudEnabled or BBT.context.lobbyId == 'offline' or not BBT.lastLobby then return nil end
+  if BBTRenderer and BBTRenderer.active then return nil end
+  if cs and cs.vfx and cs.vfx.drawUI == false and BBT.connected then return nil end
+
   local player = BBT.currentPlayer()
-  love.graphics.setFont(fonts.digitalDisco)
-  color()
-  love.graphics.rectangle('fill', project.res.x - 174, 8, 166, 45)
-  color(1)
-  love.graphics.rectangle('line', project.res.x - 174, 8, 166, 45)
-  local rank = player and player.rank or BBT.lastRank or 1
-  local total = 0
-  for _, value in ipairs(BBT.lastLobby.participants or {}) do if value.role ~= 'spectator' then total = total + 1 end end
+  local racers = {}
+  for _, value in ipairs(BBT.lastLobby.participants or {}) do
+    if value.role ~= 'spectator' and value.admitted ~= false then
+      racers[#racers + 1] = value
+    end
+  end
+  table.sort(racers, function(a, b)
+    local ra = tonumber(a.rank) or math.huge
+    local rb = tonumber(b.rank) or math.huge
+    if ra ~= rb then return ra < rb end
+    return (tonumber(a.accuracy) or 0) > (tonumber(b.accuracy) or 0)
+  end)
+
+  local total = math.max(1, #racers)
+  local rank = player and tonumber(player.rank) or tonumber(BBT.lastRank) or 1
+  if rank < 1 then rank = 1 end
+  if rank > total then rank = total end
+
   local showIndicator = not (BBT.modConfig and BBT.modConfig.showConnectionIndicator == false)
-  local connection = BBT.connected and 'LINK' or 'WARN'
-  local rankLabel = '#' .. tostring(rank) .. '/' .. tostring(math.max(1, total))
-  love.graphics.printf(showIndicator and (connection .. '  ' .. rankLabel) or rankLabel, project.res.x - 168, 13, 154, 'left')
-  if player then love.graphics.printf(string.format('%.2f%%  %+.2f', player.accuracy or 100, (player.accuracy or 100) - 100), project.res.x - 168, 31, 154, 'left') end
+  local header = formatOrdinal(rank) .. ' / ' .. tostring(total)
+  local sublabel = 'place'
+  if showIndicator then
+    sublabel = BBT.connected and 'place - online' or 'place - reconnecting'
+  end
+
+  local details = { sublabel }
+  local playerAcc = player and tonumber(player.accuracy) or nil
+  local gfx = savedata and savedata.options and savedata.options.graphics or nil
+  if total > 1 and player and playerAcc ~= nil then
+    local leader = racers[1]
+    local rival = nil
+    local rivalLabel = nil
+    local compareTarget = nil
+    if rank == 1 then
+      for _, candidate in ipairs(racers) do
+        if candidate ~= player then
+          compareTarget = candidate
+          rival = candidate
+          rivalLabel = '#2'
+          break
+        end
+      end
+    else
+      if leader and leader ~= player then
+        compareTarget = leader
+        rivalLabel = '#1'
+      end
+      -- Show the racer directly ahead when in 3rd or lower so the player sees
+      -- both their gap to 1st and the immediate position to overtake.
+      local ahead = racers[rank - 1]
+      rival = (ahead and ahead ~= player) and ahead or compareTarget
+    end
+    if compareTarget then
+      local targetAcc = tonumber(compareTarget.accuracy) or 100
+      local delta = playerAcc - targetAcc
+      if math.abs(delta) < 0.005 then
+        details[#details + 1] = 'tied with ' .. rivalLabel
+      elseif rank == 1 then
+        details[#details + 1] = string.format('%+.2f%% ahead of %s', delta, rivalLabel)
+      else
+        details[#details + 1] = string.format('%+.2f%% behind %s', delta, rivalLabel)
+      end
+    end
+    if rival then
+      local rivalRank = tonumber(rival.rank) or (rank == 1 and 2 or 1)
+      local rivalAcc = tonumber(rival.accuracy) or 100
+      details[#details + 1] = string.format(
+        '#%d %s %.2f%%',
+        rivalRank,
+        truncateRaceName(rival.displayName or 'Rival', 9),
+        rivalAcc
+      )
+    end
+  elseif player and playerAcc ~= nil then
+    if not gfx or gfx.showAccuracy ~= false then
+      details[#details + 1] = string.format('%.2f%%', playerAcc)
+    end
+  end
+
+  local progressMode = gfx and gfx.showProgressToNextRank or 'off'
+  local showStandingBar = total > 1 and progressMode ~= 'off'
+  local fillRatio = total > 1 and math.max(0, math.min(1, (total - rank) / (total - 1))) or 1
+
+  return {
+    header = header,
+    detailsText = table.concat(details, '\n'),
+    detailCount = #details,
+    rank = rank,
+    total = total,
+    showStandingBar = showStandingBar,
+    fillRatio = fillRatio,
+  }
+end
+
+BBT.raceHudState = buildRaceHudState
+
+function BBT.drawRaceHud()
+  local hud = buildRaceHudState()
+  if not hud then return end
+  -- Beatblock 1.9.2a revamped its HUD into modular Top-Middle (combo), Top-Right
+  -- (accuracy, judgement counts, live rank badge, rank progress ring/bar), and
+  -- bottom-corner tracks, all drawn with outline() and cs.vfx.uiColor. Anchor
+  -- the online race HUD to the unoccupied Top-Left corner using the exact same
+  -- native typography and outline contract so both HUDs coexist cleanly.
+  local x = hud.showStandingBar and 15 or 5
+  local uiColor = (cs and cs.vfx and cs.vfx.uiColor) or 1
+  local myOutline = cs and cs.outline or nil
+  if cs and type(cs.outlineOnlyHUD) == 'number' and cs.outlineOnlyHUD > -1 then
+    myOutline = cs.outlineOnlyHUD
+  end
+  local previousFont = love.graphics.getFont and love.graphics.getFont() or nil
+  local previousLineWidth = love.graphics.getLineWidth and love.graphics.getLineWidth() or nil
+
+  local function drawContent()
+    color(uiColor)
+    if fonts and fonts.digitalDisco then love.graphics.setFont(fonts.digitalDisco) end
+    love.graphics.printf(hud.header, x, 5, 175, 'left')
+    if fonts and fonts.main then love.graphics.setFont(fonts.main) end
+    love.graphics.printf(hud.detailsText, x, 17, 175, 'left')
+    if hud.showStandingBar and love.graphics.line and love.graphics.setLineWidth then
+      local barX = 7
+      local barY = 8
+      local barHeight = math.max(26, 12 + hud.detailCount * 8)
+      love.graphics.setLineWidth(1)
+      love.graphics.line(barX - 2, barY, barX + 3, barY)
+      love.graphics.line(barX - 2, barY + barHeight, barX + 3, barY + barHeight)
+      love.graphics.line(barX + 0.5, barY, barX + 0.5, barY + barHeight)
+      love.graphics.setLineWidth(3)
+      love.graphics.line(
+        barX + 0.5,
+        barY + barHeight,
+        barX + 0.5,
+        barY + barHeight - (barHeight * hud.fillRatio)
+      )
+    end
+  end
+
+  if type(outline) == 'function' then
+    outline(drawContent, myOutline)
+  else
+    drawContent()
+  end
+
+  if previousLineWidth and love.graphics.setLineWidth then
+    love.graphics.setLineWidth(previousLineWidth)
+  end
+  if previousFont and love.graphics.setFont then
+    love.graphics.setFont(previousFont)
+  end
 end
 
 local function firstScoringBeat()

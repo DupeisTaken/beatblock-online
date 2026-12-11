@@ -449,6 +449,7 @@ end
 function Renderer.applySourceScore(target)
   local score=Renderer.sourceScore
   if not score or not target then return end
+  local comboChanged=target.combo~=score.combo
   target.hits=score.hits
   target.misses=score.misses
   target.barelies=score.barelies
@@ -456,6 +457,12 @@ function Renderer.applySourceScore(target)
   target.maxCombo=score.maxCombo
   target.currentMaxHits=score.currentMaxHits
   target.maxHits=score.maxHits
+  -- Beatblock's topMiddle combo HUD prints cs.vfx.comboDisplay rather than
+  -- cs.combo. Keep it synchronized when the hidden simulation diverges so
+  -- OBS Full streams never display a stale local combo count.
+  if target.vfx and (comboChanged or not target.vfx.comboMissTween) then
+    target.vfx.comboDisplay=score.combo
+  end
 end
 
 local function applySourceResults(target)
@@ -532,7 +539,10 @@ local function updateSourceScore()
   if sourceAccuracy~=sourceAccuracy or sourceAccuracy<0 or sourceAccuracy>100
     or sourceOffset~=sourceOffset or sourceOffset==math.huge or sourceOffset==-math.huge then return end
   Renderer.lastScoreSequence=sequence
-  Renderer.sourceAccuracy=sourceAccuracy
+  -- Shared memory transfers accuracy as a 32-bit float; recover the exact
+  -- 2-decimal value emitted by accuracyFromCounts so float32 rounding (e.g.
+  -- 99.14 -> 99.139999) cannot shift grade thresholds or drop 0.01% in HUDs.
+  Renderer.sourceAccuracy=math.floor(sourceAccuracy*100+0.5)/100
   Renderer.sourceOffset=sourceOffset
   Renderer.sourceScore=score
   Renderer.resultsReady=flags%2==1

@@ -15,7 +15,7 @@ const read = (path) => readFile(resolve(root, path), 'utf8');
 // the game changes, never to make a failing layout pass.
 const GAME_FONTS = [
   { name: 'main', file: 'Axmolotl.ttf', size: 16 },
-  { name: 'digitalDisco', file: 'DigitalDisco-Thin.ttf', size: 16 },
+  { name: 'digitalDisco', file: 'DigitalDisco-Thin-Edit.ttf', size: 16 },
 ];
 
 test('the UI harness builds the fonts Beatblock actually renders', async () => {

@@ -31,7 +31,7 @@ body:
     attributes:
       label: Exact Beatblock version and build token
       description: Copy the complete top-right value exactly, including the bracketed build token. Accepted does not mean this build has been verified.
-      placeholder: 1.7.1a (Early Access)[d40b7083]
+      placeholder: 1.9.2a (Early Access)[27178cc4]
     validations:
       required: true
   - type: dropdown

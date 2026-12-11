@@ -105,9 +105,22 @@ times = 1
 [[patches]]
 [patches.pattern]
 target = "obj/GameManager.lua"
+# Beatblock 1.9.2a computes live rank badges and next-rank progress rings/bars
+# from `accuracy` before rounding `acc` for the top-right percentage label.
+# Sync `accuracy` here so OBS Full streams display the source player's exact
+# live grade and rank progress alongside their authoritative percentage.
+pattern = "local grade1, grade2 = GameManager:gradeCalc(accuracy)"
+position = "before"
+payload = "if BBTRenderer and BBTRenderer.active and BBTRenderer.sourceAccuracy then accuracy = BBTRenderer.sourceAccuracy end"
+match_indent = true
+times = 1
+
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
 # The hidden simulation still drives native HUD layout and effects, but the
 # number printed by OBS must be the delayed source player's exact accuracy.
-pattern = "acc = math.floor(acc*100)/100 -- drop everything after 2sf (round down)"
+pattern = "local acc = math.floor(accuracy*100)/100 -- drop everything after 2sf (round down)"
 position = "after"
 payload = "if BBTRenderer and BBTRenderer.active and BBTRenderer.sourceAccuracy then acc = BBTRenderer.sourceAccuracy end"
 match_indent = true

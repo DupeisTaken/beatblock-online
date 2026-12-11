@@ -16,10 +16,10 @@ release:
 
 | Beatblock Online | Online protocol | Tested Beatblock build            | Newer Beatblock builds |
 | ---------------- | --------------: | --------------------------------- | ---------------------- |
-| `0.3.1`          |               3 | `1.7.1a (Early Access)[d40b7083]` | Accepted, unverified   |
+| `0.3.1`          |               3 | `1.9.2a (Early Access)[27178cc4]` | Accepted, unverified   |
 | `0.3.0`          |               3 | `1.7.1a (Early Access)[d40b7083]` | Accepted, unverified   |
 
-The release title is **v0.3.1 for Beatblock 1.7.1a+**. The `+` means the
+The release title is **v0.3.1 for Beatblock 1.9.2a+**. The `+` means the
 installer may accept newer structurally valid Beatblock releases; it does not
 mean they are verified or promise forward compatibility.
 
@@ -38,9 +38,9 @@ the exact displayed version and bracketed build token pass the compatibility
 suite.
 
 Exact Beatblock identity becomes available after the game starts. Beatblock
-draws a version such as `1.7.1a (Early Access)[d40b7083]` in the top-right
+draws a version such as `1.9.2a (Early Access)[27178cc4]` in the top-right
 corner. The injected adapter sends that complete value to the local runtime,
-which uses the bracketed upstream build token (`d40b7083`) as the primary
+which uses the bracketed upstream build token (`27178cc4`) as the primary
 identity.
 
 If a future game release changes the label format, the runtime deterministically
